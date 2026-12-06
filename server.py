@@ -52,6 +52,8 @@ def _cors_origins() -> list[str]:
 _load_dotenv()
 
 from agent import MODEL, build_initial_workflow_state  # noqa: E402
+from book_tracker import BookTracker  # noqa: E402
+from frame_sampler import FrameSampler  # noqa: E402
 from live_tools import (  # noqa: E402
     LIVE_MODEL_ID,
     TOOL_NAMES,
@@ -60,6 +62,8 @@ from live_tools import (  # noqa: E402
     scheduling_for,
     tool_headline,
 )
+from ocr_pipeline import identify_book, identify_books_batch  # noqa: E402
+from spine_detection import detect_spines  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -92,6 +96,9 @@ class IntakeSession:
     prices: dict[str, Any] = field(default_factory=dict)
     room_measurements: dict[str, Any] = field(default_factory=dict)
     sweep_active: bool = False
+    book_tracker: BookTracker = field(default_factory=BookTracker)
+    frame_sampler: FrameSampler = field(default_factory=FrameSampler)
+    frame_process_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     transcript: list[dict[str, str]] = field(default_factory=list)
     tool_activity: list[dict[str, Any]] = field(default_factory=list)
     last_workflow: dict[str, Any] | None = None
@@ -156,21 +163,89 @@ def _total_inventory_value(session: IntakeSession) -> float:
     return round(total, 2)
 
 
+def _sync_session_inventory(session: IntakeSession) -> None:
+    session.detected_books = session.book_tracker.to_session_dicts()
+    session.frames = session.frame_sampler.stored_frames
+
+
 def _inventory_payload(session: IntakeSession) -> dict[str, Any]:
+    _sync_session_inventory(session)
+    total_value = _total_inventory_value(session)
+    books_summary = [
+        {
+            "book_id": b.book_id,
+            "title": b.title,
+            "author": b.author,
+            "times_seen": b.times_seen,
+            "confidence": b.confidence,
+        }
+        for b in session.book_tracker.get_inventory()
+    ]
     return {
         "type": "inventory_update",
-        "book_count": len(session.detected_books),
+        "book_count": session.book_tracker.get_count(),
         "non_book_count": len(session.non_book_items),
         "priced_count": sum(
             1 for book in session.detected_books if book.get("replacement_value") is not None
         ),
         "frame_count": len(session.frames),
-        "total_value": _total_inventory_value(session),
+        "total_value": total_value,
         "books": session.detected_books,
         "non_book_items": session.non_book_items,
         "room_measurements": session.room_measurements,
         "sweep_active": session.sweep_active,
         "packet_ready": session.packet_ready,
+        "data": {
+            "books": books_summary,
+            "total_count": session.book_tracker.get_count(),
+            "total_value": total_value,
+        },
+    }
+
+
+async def _detect_books_in_frame(session: IntakeSession) -> dict[str, Any]:
+    """Run spine detection + OCR on the latest camera frame and start sweep sampling."""
+    if not session.frame_sampler.is_active:
+        session.frame_sampler.start()
+    session.sweep_active = True
+
+    frame = session.last_frame
+    if frame is None or (time.monotonic() - session.last_frame_at > 12.0):
+        return {
+            "books_found_this_frame": 0,
+            "new_books": 0,
+            "total_unique_books": session.book_tracker.get_count(),
+            "new_titles": [],
+            "message": "No fresh camera frame available yet. Keep aiming at the shelf.",
+        }
+
+    async with session.frame_process_lock:
+        frame_index = session.frame_sampler._frame_count + 1
+        session.frame_sampler._frame_count = frame_index
+        if len(session.frame_sampler.stored_frames) >= session.frame_sampler.max_stored_frames:
+            session.frame_sampler.stored_frames.pop(0)
+        session.frame_sampler.stored_frames.append(frame)
+
+        spines = await detect_spines(frame, frame_index=frame_index)
+        identifications = await identify_books_batch([spine.raw_text for spine in spines])
+
+        new_books = 0
+        new_titles: list[str] = []
+        for spine, ident in zip(spines, identifications):
+            tracked, is_new = session.book_tracker.add_detection(spine, ident)
+            if is_new:
+                new_books += 1
+                new_titles.append(tracked.title)
+
+        _sync_session_inventory(session)
+        session.revision += 1
+
+    return {
+        "books_found_this_frame": len(spines),
+        "new_books": new_books,
+        "total_unique_books": session.book_tracker.get_count(),
+        "new_titles": new_titles,
+        "summary": session.book_tracker.get_summary(),
     }
 
 
@@ -226,6 +301,7 @@ def set_camera_mode(session: IntakeSession, enabled: bool) -> bool:
         session.sweep_active = enabled
         session.camera_mode_revision += 1
     if not enabled:
+        session.frame_sampler.stop()
         session.last_frame = None
         session.last_frame_id = ""
         session.last_frame_at = 0.0
@@ -502,11 +578,7 @@ async def live_voice(websocket: WebSocket) -> None:
         urgent = False
         try:
             if name == "detect_books_in_frame":
-                logger.info("spine detection not implemented")
-                result: dict[str, Any] = {
-                    "books_found": 0,
-                    "message": "Pipeline not ready",
-                }
+                result: dict[str, Any] = await _detect_books_in_frame(session)
             elif name == "price_library":
                 logger.info("pricing not implemented")
                 result = {"status": "not_ready"}
@@ -533,6 +605,8 @@ async def live_voice(websocket: WebSocket) -> None:
                     "non_book_count": len(session.non_book_items),
                 }
             elif name == "generate_claim_packet":
+                session.frame_sampler.stop()
+                session.sweep_active = False
                 logger.info("packet generation not implemented")
                 result = {"status": "not_ready"}
             else:
@@ -714,12 +788,28 @@ async def live_voice(websocket: WebSocket) -> None:
                                 session.last_frame = data
                                 session.last_frame_at = now
                                 session.last_frame_id = uuid.uuid4().hex
-                                if len(session.frames) >= MAX_CAPTURED_FRAMES:
-                                    session.frames.pop(0)
-                                session.frames.append(data)
                                 await live_session.send_realtime_input(
                                     video=types.Blob(data=data, mime_type="image/jpeg")
                                 )
+                                if (
+                                    session.frame_sampler.is_active
+                                    and session.frame_sampler.should_capture()
+                                    and not session.frame_process_lock.locked()
+                                ):
+                                    async def _run_background_frame(frame_bytes: bytes = data) -> None:
+                                        async with session.frame_process_lock:
+                                            summary = await session.frame_sampler.process_frame(
+                                                frame_bytes,
+                                                session.book_tracker,
+                                                detect_spines,
+                                                identify_books_batch,
+                                            )
+                                            if summary.get("new_books"):
+                                                session.revision += 1
+                                            await send(_inventory_payload(session))
+                                            await send({"type": "state", "state": _ui_state(session)})
+
+                                    track(asyncio.create_task(_run_background_frame()))
                             else:
                                 if len(data) % 2:
                                     raise ValueError("Audio must be PCM16")

@@ -1,0 +1,311 @@
+"""Book title and author disambiguation from raw spine OCR text."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from google import genai
+from google.genai import types
+
+logger = logging.getLogger(__name__)
+
+FLASH_MODEL_ID = os.getenv("LIBRARY_FLASH_MODEL", "gemini-3.8-flash")
+FALLBACK_FLASH_MODELS = ("gemini-3.6-flash", "gemini-3.5-flash-lite")
+
+OCR_BATCH_PROMPT = """
+Given this JSON list of raw texts read from book spines, identify each book:
+
+{items_json}
+
+Return a JSON array with one object per input item in the same order:
+- index: integer matching the input item's index
+- title: the most likely book title (properly capitalized)
+- author: the author's name if identifiable (properly formatted, e.g., "J.K. Rowling"), or null
+- confidence: your confidence from 0.0 to 1.0
+
+Rules:
+- Separate title from author name and exclude publisher names from the title
+- Fix obvious OCR errors and use the canonical title when recognized
+- If text is too garbled, return your best guess with low confidence
+
+Return ONLY the JSON array, no other text.
+""".strip()
+
+OCR_IDENTIFICATION_PROMPT = """
+Given this text read from a book spine, identify the book:
+
+Spine text: "{raw_text}"
+
+Return a JSON object with:
+- title: the most likely book title (properly capitalized)
+- author: the author's name if visible (properly formatted, e.g., "J.K. Rowling" not "JKROWLING"), or null if not identifiable
+- confidence: your confidence from 0.0 to 1.0
+
+Rules:
+- Separate the title from the author name — spine text often runs them together
+- Fix obvious OCR errors (e.g., "HARRY P0TTER" -> "Harry Potter")
+- Properly capitalize the title (title case)
+- If the text includes a publisher name, exclude it from the title
+- If you recognize the book, use the canonical title
+- If the text is too garbled to identify, return your best guess with low confidence
+
+Return ONLY the JSON object, no other text.
+""".strip()
+
+_title_cache: dict[str, BookIdentification] = {}
+_CLIENT: genai.Client | None = None
+
+
+def _get_client() -> genai.Client:
+    global _CLIENT
+    if _CLIENT is None:
+        if os.getenv("GEMINI_API_KEY") and not os.getenv("GOOGLE_API_KEY"):
+            os.environ["GOOGLE_API_KEY"] = os.environ["GEMINI_API_KEY"]
+        _CLIENT = genai.Client(http_options=types.HttpOptions(timeout=20_000))
+    return _CLIENT
+
+
+def _candidate_models() -> list[str]:
+    primary = os.getenv("LIBRARY_FLASH_MODEL", FLASH_MODEL_ID)
+    models = [primary]
+    for fallback in FALLBACK_FLASH_MODELS:
+        if fallback not in models:
+            models.append(fallback)
+    return models
+
+
+async def _generate_json(prompt: str, client: genai.Client | None) -> str:
+    active_client = client or _get_client()
+    models_to_try = [os.getenv("LIBRARY_FLASH_MODEL", FLASH_MODEL_ID)] if client is not None else _candidate_models()
+    contents = [types.Part(text=prompt)]
+    config = types.GenerateContentConfig(response_mime_type="application/json")
+    for model_id in models_to_try:
+        try:
+            response = await active_client.aio.models.generate_content(
+                model=model_id,
+                contents=contents,
+                config=config,
+            )
+            return response.text or ""
+        except Exception as exc:
+            err_text = str(exc)
+            retryable = any(code in err_text for code in ("503", "504", "404", "DEADLINE_EXCEEDED", "UNAVAILABLE"))
+            if retryable and model_id != models_to_try[-1]:
+                logger.warning("OCR model %s unavailable (%s); trying fallback", model_id, type(exc).__name__)
+                continue
+            raise
+    return ""
+
+
+def _strip_markdown_fences(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def _normalize_for_cache(text: str) -> str:
+    """Normalize text for cache lookup — lowercase, strip whitespace, remove punctuation."""
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def _safe_confidence(value: Any, default: float = 0.0) -> float:
+    try:
+        return max(0.0, min(1.0, float(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def clear_title_cache() -> None:
+    """Clear the in-memory OCR identification cache."""
+    _title_cache.clear()
+
+
+@dataclass
+class BookIdentification:
+    """Cleaned book title and author identified from raw spine text."""
+
+    title: str
+    author: str | None = None
+    raw_text: str = ""
+    confidence: float = 0.0
+
+
+def parse_identification_json(raw_response: str, raw_text: str) -> BookIdentification:
+    """Parse Gemini Flash JSON object into a BookIdentification instance."""
+    fallback_title = re.sub(r"\s+", " ", raw_text).strip() or "Unreadable Spine"
+    if not raw_response or not raw_response.strip():
+        return BookIdentification(title=fallback_title, author=None, raw_text=raw_text, confidence=0.1)
+
+    cleaned = _strip_markdown_fences(raw_response)
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        logger.warning("Malformed OCR identification JSON for %r: %s", raw_text[:60], exc)
+        return BookIdentification(title=fallback_title, author=None, raw_text=raw_text, confidence=0.1)
+
+    if isinstance(parsed, list) and parsed:
+        parsed = parsed[0]
+    if not isinstance(parsed, dict):
+        return BookIdentification(title=fallback_title, author=None, raw_text=raw_text, confidence=0.1)
+
+    title = str(parsed.get("title") or "").strip() or fallback_title
+    raw_author = parsed.get("author")
+    author = str(raw_author).strip() if raw_author is not None else None
+    if author in {"", "null", "None", "N/A", "unknown"}:
+        author = None
+    return BookIdentification(
+        title=title,
+        author=author,
+        raw_text=raw_text,
+        confidence=_safe_confidence(parsed.get("confidence"), 0.5),
+    )
+
+
+async def identify_book(
+    raw_text: str,
+    *,
+    client: genai.Client | None = None,
+) -> BookIdentification:
+    """Send raw spine text to Gemini Flash (with cache) to extract clean title and author."""
+    cleaned_raw = re.sub(r"\s+", " ", raw_text or "").strip()
+    if not cleaned_raw:
+        return BookIdentification(title="Unreadable Spine", author=None, raw_text="", confidence=0.0)
+
+    cache_key = _normalize_for_cache(cleaned_raw)
+    if cache_key and cache_key in _title_cache:
+        cached = _title_cache[cache_key]
+        return BookIdentification(
+            title=cached.title,
+            author=cached.author,
+            raw_text=cleaned_raw,
+            confidence=cached.confidence,
+        )
+
+    prompt = OCR_IDENTIFICATION_PROMPT.format(raw_text=cleaned_raw.replace('"', '\\"'))
+    try:
+        response_text = await _generate_json(prompt, client)
+        ident = parse_identification_json(response_text, cleaned_raw)
+    except Exception:
+        logger.exception("OCR identification failed for %r", cleaned_raw[:60])
+        ident = BookIdentification(title=cleaned_raw, author=None, raw_text=cleaned_raw, confidence=0.1)
+
+    if cache_key and ident.confidence > 0.1:
+        _title_cache[cache_key] = ident
+    return ident
+
+
+def _parse_batch_json(raw_response: str, items: list[tuple[int, str, str]]) -> dict[str, BookIdentification] | None:
+    if not raw_response or not raw_response.strip():
+        return None
+    cleaned = _strip_markdown_fences(raw_response)
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, list):
+        return None
+
+    by_index = {idx: (key, raw_text) for idx, key, raw_text in items}
+    resolved: dict[str, BookIdentification] = {}
+    for entry in parsed:
+        if not isinstance(entry, dict):
+            continue
+        idx = entry.get("index")
+        if idx not in by_index:
+            continue
+        key, raw_text = by_index[idx]
+        title = str(entry.get("title") or "").strip() or raw_text
+        raw_author = entry.get("author")
+        author = str(raw_author).strip() if raw_author is not None else None
+        if author in {"", "null", "None", "N/A", "unknown"}:
+            author = None
+        ident = BookIdentification(
+            title=title,
+            author=author,
+            raw_text=raw_text,
+            confidence=_safe_confidence(entry.get("confidence"), 0.5),
+        )
+        if key and ident.confidence > 0.1:
+            _title_cache[key] = ident
+        resolved[key] = ident
+    return resolved
+
+
+async def identify_books_batch(
+    raw_texts: list[str],
+    *,
+    client: genai.Client | None = None,
+) -> list[BookIdentification]:
+    """Identify multiple spine texts with cache deduplication and batched Flash calls."""
+    if not raw_texts:
+        return []
+
+    ordered_keys: list[tuple[str, str]] = []
+    uncached: list[tuple[int, str, str]] = []
+    seen_uncached: set[str] = set()
+
+    for text in raw_texts:
+        cleaned = re.sub(r"\s+", " ", text or "").strip()
+        key = _normalize_for_cache(cleaned)
+        ordered_keys.append((key, cleaned))
+        if key and key not in _title_cache and key not in seen_uncached:
+            seen_uncached.add(key)
+            uncached.append((len(uncached), key, cleaned))
+
+    if len(uncached) == 1:
+        await identify_book(uncached[0][2], client=client)
+    elif len(uncached) > 1:
+        chunk_size = 25
+        for start in range(0, len(uncached), chunk_size):
+            chunk = [(i - start, k, txt) for i, (_, k, txt) in enumerate(uncached[start : start + chunk_size], start)]
+            payload = json.dumps(
+                [{"index": idx, "raw_text": txt} for idx, _k, txt in chunk],
+                ensure_ascii=False,
+            )
+            prompt = OCR_BATCH_PROMPT.format(items_json=payload)
+            resolved: dict[str, BookIdentification] | None = None
+            try:
+                raw_resp = await _generate_json(prompt, client)
+                resolved = _parse_batch_json(raw_resp, chunk)
+            except Exception:
+                logger.exception("Batched OCR identification failed for chunk of %d", len(chunk))
+            if resolved is None:
+                await asyncio.gather(*(identify_book(txt, client=client) for _, _k, txt in chunk))
+
+    results: list[BookIdentification] = []
+    for key, cleaned in ordered_keys:
+        if not cleaned:
+            results.append(BookIdentification(title="Unreadable Spine", author=None, raw_text="", confidence=0.0))
+        elif key in _title_cache:
+            cached = _title_cache[key]
+            results.append(
+                BookIdentification(
+                    title=cached.title,
+                    author=cached.author,
+                    raw_text=cleaned,
+                    confidence=cached.confidence,
+                )
+            )
+        else:
+            results.append(BookIdentification(title=cleaned, author=None, raw_text=cleaned, confidence=0.1))
+    return results
+
+
+__all__ = [
+    "BookIdentification",
+    "FLASH_MODEL_ID",
+    "OCR_IDENTIFICATION_PROMPT",
+    "_normalize_for_cache",
+    "clear_title_cache",
+    "identify_book",
+    "identify_books_batch",
+    "parse_identification_json",
+]

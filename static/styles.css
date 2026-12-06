@@ -239,6 +239,12 @@ input {
   color: var(--text-muted);
 }
 
+.card-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 /* Large mobile-first camera viewfinder */
 .camera-stage {
   position: relative;
@@ -535,10 +541,50 @@ input {
   color: var(--text-muted);
 }
 
+.item-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.seen-badge {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(92, 184, 255, 0.14);
+  color: var(--accent);
+  white-space: nowrap;
+}
+
 .item-price {
   font-weight: 600;
   color: var(--success);
   white-space: nowrap;
+}
+
+.inventory-item.book-new {
+  animation: bookFadeIn 450ms ease-out;
+}
+
+@keyframes bookFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+    background: rgba(92, 184, 255, 0.22);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    background: rgba(255, 255, 255, 0.04);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .inventory-item.book-new {
+    animation: none;
+  }
 }
 
 .empty-item {

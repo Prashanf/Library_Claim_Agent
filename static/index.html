@@ -149,10 +149,13 @@
             </div>
           </section>
 
-          <section class="card books-card">
+          <section class="card books-card" id="inventoryPanel">
             <div class="card-head">
               <h2 class="card-title">Detected Books</h2>
-              <span id="pricedCountLabel" class="card-hint">0 priced</span>
+              <div class="card-meta">
+                <span id="scanStatus" class="status-pill neutral">Ready</span>
+                <span id="pricedCountLabel" class="card-hint">0 priced</span>
+              </div>
             </div>
             <ul id="booksList" class="inventory-list" tabindex="0" aria-label="Detected books list">
               <li class="empty-item">No books detected yet. Pan slowly across your shelves with the camera on.</li>

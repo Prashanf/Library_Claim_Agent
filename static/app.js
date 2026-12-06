@@ -7,6 +7,7 @@ const totalValueEl = document.querySelector("#totalValue");
 const nonBookCountEl = document.querySelector("#nonBookCount");
 const roomFloorEl = document.querySelector("#roomFloor");
 const pricedCountLabelEl = document.querySelector("#pricedCountLabel");
+const scanStatusEl = document.querySelector("#scanStatus");
 const callStatusEl = document.querySelector("#callStatus");
 const sweepBadgeEl = document.querySelector("#sweepBadge");
 const modelLabelEl = document.querySelector("#modelLabel");
@@ -46,6 +47,7 @@ let cameraStream = null;
 let frameTimer = null;
 let nextPlaybackTime = 0;
 const playbackSources = new Set();
+const seenBookKeys = new Set();
 
 let sessionId = null;
 let state = {
@@ -108,8 +110,13 @@ function render() {
   renderTranscript();
   renderTeam();
   downloadPacketBtn.disabled = !state.packet_ready || !sessionId;
-  sweepBadgeEl.textContent = state.sweep_active ? "Sweep active" : "Sweep idle";
-  sweepBadgeEl.className = `status-pill ${state.sweep_active ? "" : "neutral"}`.trim();
+  const scanning = Boolean(state.sweep_active);
+  sweepBadgeEl.textContent = scanning ? "Scanning..." : "Ready";
+  sweepBadgeEl.className = `status-pill ${scanning ? "info" : "neutral"}`.trim();
+  if (scanStatusEl) {
+    scanStatusEl.textContent = scanning ? "Scanning..." : "Ready";
+    scanStatusEl.className = `status-pill ${scanning ? "info" : "neutral"}`.trim();
+  }
 }
 
 function renderMetrics() {
@@ -130,16 +137,24 @@ function renderBooks() {
     return;
   }
   booksListEl.innerHTML = books
-    .map((book) => {
-      const author = book.author ? `by ${escapeHtml(book.author)}` : "Author pending";
-      const price = book.replacement_value != null ? formatMoney(book.replacement_value) : "Unpriced";
+    .map((book, idx) => {
+      const key = book.book_id || `${book.title || ""}::${book.author || ""}::${idx}`;
+      const isNew = !seenBookKeys.has(key);
+      seenBookKeys.add(key);
+      const author = book.author ? `by ${escapeHtml(book.author)}` : "Author unknown";
+      const timesSeen = Number(book.times_seen || 1);
+      const seenLabel = `${timesSeen}× seen`;
+      const price = book.replacement_value != null ? formatMoney(book.replacement_value) : "";
       return `
-        <li class="inventory-item">
+        <li class="inventory-item ${isNew ? "book-new" : ""}">
           <div class="item-main">
             <span class="item-title">${escapeHtml(book.title || "Untitled book")}</span>
             <span class="item-sub">${author}</span>
           </div>
-          <span class="item-price">${escapeHtml(price)}</span>
+          <div class="item-badges">
+            <span class="seen-badge">${escapeHtml(seenLabel)}</span>
+            ${price ? `<span class="item-price">${escapeHtml(price)}</span>` : ""}
+          </div>
         </li>`;
     })
     .join("");
@@ -232,16 +247,20 @@ function applyToolEvent(message) {
 }
 
 function handleInventoryUpdate(message) {
+  const data = message.data || {};
+  const books = message.books ?? data.books ?? [];
+  const bookCount = message.book_count ?? data.total_count ?? books.length;
+  const totalValue = message.total_value ?? data.total_value ?? 0;
   setState({
-    book_count: message.book_count ?? 0,
-    non_book_count: message.non_book_count ?? 0,
+    book_count: bookCount,
+    non_book_count: message.non_book_count ?? (state.non_book_items || []).length,
     priced_count: message.priced_count ?? 0,
-    total_value: message.total_value ?? 0,
-    books: message.books || [],
-    non_book_items: message.non_book_items || [],
-    room_measurements: message.room_measurements || {},
-    sweep_active: Boolean(message.sweep_active),
-    packet_ready: Boolean(message.packet_ready),
+    total_value: totalValue,
+    books,
+    non_book_items: message.non_book_items ?? state.non_book_items ?? [],
+    room_measurements: message.room_measurements ?? state.room_measurements ?? {},
+    sweep_active: message.sweep_active !== undefined ? Boolean(message.sweep_active) : state.sweep_active,
+    packet_ready: message.packet_ready !== undefined ? Boolean(message.packet_ready) : state.packet_ready,
   });
 }
 
@@ -286,6 +305,7 @@ async function createSession(resume = false) {
   const previous = sessionId || sessionStorage.getItem("librarySessionId");
   disconnectLive();
   const epoch = generation;
+  seenBookKeys.clear();
   setStatus("Connecting", "neutral");
   sessionId = null;
 

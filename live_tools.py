@@ -201,7 +201,10 @@ def tool_headline(name: str, args: dict[str, Any], result: dict[str, Any] | None
     if name == "detect_books_in_frame":
         if result is None:
             return "Scanning bookshelf frame"
-        return f"Found {result.get('books_found', 0)} book(s) — {result.get('message', 'ready')}"
+        found = result.get("books_found_this_frame", result.get("books_found", 0))
+        total = result.get("total_unique_books", found)
+        new_count = result.get("new_books", 0)
+        return f"Detected {found} spine(s) (+{new_count} new, {total} total)"
     if name == "price_library":
         if result is None:
             return "Looking up book prices"
