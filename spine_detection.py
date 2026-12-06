@@ -53,8 +53,8 @@ def _get_client() -> genai.Client:
     return _CLIENT
 
 
-def _candidate_models() -> list[str]:
-    primary = os.getenv("LIBRARY_FLASH_MODEL", FLASH_MODEL_ID)
+def _candidate_models(primary_override: str | None = None) -> list[str]:
+    primary = primary_override or os.getenv("LIBRARY_FLASH_MODEL", FLASH_MODEL_ID)
     models = [primary]
     for fallback in FALLBACK_FLASH_MODELS:
         if fallback not in models:
@@ -142,6 +142,7 @@ async def detect_spines(
     frame_bytes: bytes,
     frame_index: int = 0,
     *,
+    model_id: str | None = None,
     client: genai.Client | None = None,
 ) -> list[DetectedSpine]:
     """Send a JPEG frame to Gemini Flash and return detected book spines."""
@@ -149,30 +150,34 @@ async def detect_spines(
         return []
 
     active_client = client or _get_client()
-    models_to_try = [os.getenv("LIBRARY_FLASH_MODEL", FLASH_MODEL_ID)] if client is not None else _candidate_models()
+    models_to_try = (
+        [model_id or os.getenv("LIBRARY_FLASH_MODEL", FLASH_MODEL_ID)]
+        if client is not None and model_id is None
+        else _candidate_models(model_id)
+    )
     contents = [
         types.Part.from_bytes(data=frame_bytes, mime_type="image/jpeg"),
         types.Part(text=SPINE_DETECTION_PROMPT),
     ]
     config = types.GenerateContentConfig(response_mime_type="application/json")
 
-    for model_id in models_to_try:
+    for candidate_model in models_to_try:
         try:
             response = await active_client.aio.models.generate_content(
-                model=model_id,
+                model=candidate_model,
                 contents=contents,
                 config=config,
             )
             spines = parse_spines_json(response.text or "", frame_index=frame_index)
-            logger.info("Frame %d (%s): detected %d book spine(s)", frame_index, model_id, len(spines))
+            logger.info("Frame %d (%s): detected %d book spine(s)", frame_index, candidate_model, len(spines))
             return spines
         except Exception as exc:
             err_text = str(exc)
             retryable = any(code in err_text for code in ("503", "504", "404", "DEADLINE_EXCEEDED", "UNAVAILABLE"))
-            if retryable and model_id != models_to_try[-1]:
-                logger.warning("Spine detection model %s unavailable (%s); trying fallback", model_id, type(exc).__name__)
+            if retryable and candidate_model != models_to_try[-1]:
+                logger.warning("Spine detection model %s unavailable (%s); trying fallback", candidate_model, type(exc).__name__)
                 continue
-            logger.exception("Spine detection failed on frame %d with %s", frame_index, model_id)
+            logger.exception("Spine detection failed on frame %d with %s", frame_index, candidate_model)
             return []
     return []
 

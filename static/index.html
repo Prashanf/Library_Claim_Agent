@@ -19,6 +19,13 @@
         <div class="header-actions">
           <span id="callStatus" class="status-pill neutral" role="status" aria-live="polite">Connecting</span>
           <button
+            id="openSetupBtn"
+            class="secondary-button"
+            type="button"
+          >
+            Setup &amp; Models
+          </button>
+          <button
             id="downloadPacketBtn"
             class="primary-button"
             type="button"
@@ -184,6 +191,98 @@
         </aside>
       </main>
     </div>
+
+    <dialog id="setupDialog" class="setup-dialog" aria-labelledby="setupDialogTitle" closedby="any">
+      <div class="dialog-header">
+        <h2 id="setupDialogTitle">API Key &amp; Model Configuration</h2>
+        <button id="closeSetupBtn" class="secondary-button" type="button" aria-label="Close setup dialog">Close</button>
+      </div>
+      <div class="dialog-body">
+        <form id="apiKeyProbeForm" class="setup-form" method="post" novalidate>
+          <fieldset class="setup-fieldset">
+            <legend>1. Gemini API Key &amp; Auto-Test</legend>
+            <div class="form-field">
+              <label for="apiKeyInput">Gemini API Key</label>
+              <div class="input-with-action">
+                <input
+                  id="apiKeyInput"
+                  name="api_key"
+                  type="password"
+                  autocomplete="off"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  aria-describedby="apiKeyHelp"
+                  placeholder="Enter your Gemini API key (or leave blank to test active key)"
+                />
+                <button
+                  id="toggleApiKeyBtn"
+                  class="secondary-button"
+                  type="button"
+                  aria-pressed="false"
+                  aria-label="Show API key"
+                >
+                  Show
+                </button>
+              </div>
+              <p id="apiKeyHelp" class="field-hint">
+                Stored in memory for the current session only. Leave blank to test the active server key.
+              </p>
+            </div>
+            <div class="form-actions">
+              <button id="probeModelsBtn" class="primary-button" type="submit">
+                Save Key &amp; Test Models
+              </button>
+              <span id="probeStatusText" class="probe-status" role="status" aria-live="polite"></span>
+            </div>
+          </fieldset>
+        </form>
+
+        <section class="probe-results-section" aria-label="Model test results">
+          <h3 class="section-subtitle">2. Model Availability Check</h3>
+          <div class="probe-columns">
+            <div class="probe-group">
+              <h4 class="probe-group-title">Live Voice &amp; Video</h4>
+              <ul id="liveProbeList" class="probe-list">
+                <li class="empty-item">Not tested yet.</li>
+              </ul>
+            </div>
+            <div class="probe-group">
+              <h4 class="probe-group-title">Vision / OCR / Workflow</h4>
+              <ul id="flashProbeList" class="probe-list">
+                <li class="empty-item">Not tested yet.</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+
+        <form id="modelOverrideForm" class="setup-form" method="post">
+          <fieldset class="setup-fieldset">
+            <legend>3. Manual Model Override (Current Session)</legend>
+            <div class="override-grid">
+              <div class="form-field">
+                <label for="liveModelSelect">Live Voice &amp; Video Model</label>
+                <select id="liveModelSelect" name="live_model"></select>
+              </div>
+              <div class="form-field">
+                <label for="flashModelSelect">Vision &amp; OCR Model</label>
+                <select id="flashModelSelect" name="flash_model"></select>
+              </div>
+              <div class="form-field">
+                <label for="workflowModelSelect">ADK Workflow Model</label>
+                <select id="workflowModelSelect" name="workflow_model"></select>
+              </div>
+            </div>
+            <div class="form-actions">
+              <button id="applyModelsBtn" class="primary-button" type="submit">
+                Apply Manual Override
+              </button>
+              <span id="overrideStatusText" class="probe-status" role="status" aria-live="polite"></span>
+            </div>
+          </fieldset>
+        </form>
+      </div>
+    </dialog>
 
     <canvas id="frameCanvas" hidden></canvas>
     <script src="/static/app.js"></script>

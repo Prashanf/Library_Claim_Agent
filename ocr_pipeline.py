@@ -71,8 +71,8 @@ def _get_client() -> genai.Client:
     return _CLIENT
 
 
-def _candidate_models() -> list[str]:
-    primary = os.getenv("LIBRARY_FLASH_MODEL", FLASH_MODEL_ID)
+def _candidate_models(primary_override: str | None = None) -> list[str]:
+    primary = primary_override or os.getenv("LIBRARY_FLASH_MODEL", FLASH_MODEL_ID)
     models = [primary]
     for fallback in FALLBACK_FLASH_MODELS:
         if fallback not in models:
@@ -80,15 +80,23 @@ def _candidate_models() -> list[str]:
     return models
 
 
-async def _generate_json(prompt: str, client: genai.Client | None) -> str:
+async def _generate_json(
+    prompt: str,
+    client: genai.Client | None,
+    model_id: str | None = None,
+) -> str:
     active_client = client or _get_client()
-    models_to_try = [os.getenv("LIBRARY_FLASH_MODEL", FLASH_MODEL_ID)] if client is not None else _candidate_models()
+    models_to_try = (
+        [model_id or os.getenv("LIBRARY_FLASH_MODEL", FLASH_MODEL_ID)]
+        if client is not None and model_id is None
+        else _candidate_models(model_id)
+    )
     contents = [types.Part(text=prompt)]
     config = types.GenerateContentConfig(response_mime_type="application/json")
-    for model_id in models_to_try:
+    for candidate_model in models_to_try:
         try:
             response = await active_client.aio.models.generate_content(
-                model=model_id,
+                model=candidate_model,
                 contents=contents,
                 config=config,
             )
@@ -96,8 +104,8 @@ async def _generate_json(prompt: str, client: genai.Client | None) -> str:
         except Exception as exc:
             err_text = str(exc)
             retryable = any(code in err_text for code in ("503", "504", "404", "DEADLINE_EXCEEDED", "UNAVAILABLE"))
-            if retryable and model_id != models_to_try[-1]:
-                logger.warning("OCR model %s unavailable (%s); trying fallback", model_id, type(exc).__name__)
+            if retryable and candidate_model != models_to_try[-1]:
+                logger.warning("OCR model %s unavailable (%s); trying fallback", candidate_model, type(exc).__name__)
                 continue
             raise
     return ""
@@ -172,6 +180,7 @@ def parse_identification_json(raw_response: str, raw_text: str) -> BookIdentific
 async def identify_book(
     raw_text: str,
     *,
+    model_id: str | None = None,
     client: genai.Client | None = None,
 ) -> BookIdentification:
     """Send raw spine text to Gemini Flash (with cache) to extract clean title and author."""
@@ -191,7 +200,7 @@ async def identify_book(
 
     prompt = OCR_IDENTIFICATION_PROMPT.format(raw_text=cleaned_raw.replace('"', '\\"'))
     try:
-        response_text = await _generate_json(prompt, client)
+        response_text = await _generate_json(prompt, client, model_id=model_id)
         ident = parse_identification_json(response_text, cleaned_raw)
     except Exception:
         logger.exception("OCR identification failed for %r", cleaned_raw[:60])
@@ -242,6 +251,7 @@ def _parse_batch_json(raw_response: str, items: list[tuple[int, str, str]]) -> d
 async def identify_books_batch(
     raw_texts: list[str],
     *,
+    model_id: str | None = None,
     client: genai.Client | None = None,
 ) -> list[BookIdentification]:
     """Identify multiple spine texts with cache deduplication and batched Flash calls."""
@@ -261,7 +271,7 @@ async def identify_books_batch(
             uncached.append((len(uncached), key, cleaned))
 
     if len(uncached) == 1:
-        await identify_book(uncached[0][2], client=client)
+        await identify_book(uncached[0][2], model_id=model_id, client=client)
     elif len(uncached) > 1:
         chunk_size = 25
         for start in range(0, len(uncached), chunk_size):
@@ -273,12 +283,12 @@ async def identify_books_batch(
             prompt = OCR_BATCH_PROMPT.format(items_json=payload)
             resolved: dict[str, BookIdentification] | None = None
             try:
-                raw_resp = await _generate_json(prompt, client)
+                raw_resp = await _generate_json(prompt, client, model_id=model_id)
                 resolved = _parse_batch_json(raw_resp, chunk)
             except Exception:
                 logger.exception("Batched OCR identification failed for chunk of %d", len(chunk))
             if resolved is None:
-                await asyncio.gather(*(identify_book(txt, client=client) for _, _k, txt in chunk))
+                await asyncio.gather(*(identify_book(txt, model_id=model_id, client=client) for _, _k, txt in chunk))
 
     results: list[BookIdentification] = []
     for key, cleaned in ordered_keys:

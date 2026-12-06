@@ -23,6 +23,22 @@ const cameraTag = document.querySelector("#cameraTag");
 const frameCanvas = document.querySelector("#frameCanvas");
 const textForm = document.querySelector("#textForm");
 const textInput = document.querySelector("#textInput");
+const openSetupBtn = document.querySelector("#openSetupBtn");
+const setupDialog = document.querySelector("#setupDialog");
+const closeSetupBtn = document.querySelector("#closeSetupBtn");
+const apiKeyProbeForm = document.querySelector("#apiKeyProbeForm");
+const apiKeyInput = document.querySelector("#apiKeyInput");
+const toggleApiKeyBtn = document.querySelector("#toggleApiKeyBtn");
+const probeModelsBtn = document.querySelector("#probeModelsBtn");
+const probeStatusText = document.querySelector("#probeStatusText");
+const liveProbeListEl = document.querySelector("#liveProbeList");
+const flashProbeListEl = document.querySelector("#flashProbeList");
+const modelOverrideForm = document.querySelector("#modelOverrideForm");
+const liveModelSelect = document.querySelector("#liveModelSelect");
+const flashModelSelect = document.querySelector("#flashModelSelect");
+const workflowModelSelect = document.querySelector("#workflowModelSelect");
+const applyModelsBtn = document.querySelector("#applyModelsBtn");
+const overrideStatusText = document.querySelector("#overrideStatusText");
 
 const DEFAULT_API_ORIGIN = "http://127.0.0.1:4177";
 const API_ORIGIN = window.location.protocol === "file:" ? DEFAULT_API_ORIGIN : window.location.origin;
@@ -60,6 +76,12 @@ let state = {
   room_measurements: {},
   sweep_active: false,
   packet_ready: false,
+  live_model: "gemini-3.8-live",
+  flash_model: "gemini-3.8-flash",
+  workflow_model: "gemini-3.8-flash",
+  has_api_key: false,
+  available_models: { flash_models: [], live_models: [] },
+  model_probe_results: {},
   transcript: [],
   tool_activity: [],
 };
@@ -109,6 +131,8 @@ function render() {
   renderNonBooks();
   renderTranscript();
   renderTeam();
+  renderModelSummary();
+  renderSetupPanel();
   downloadPacketBtn.disabled = !state.packet_ready || !sessionId;
   const scanning = Boolean(state.sweep_active);
   sweepBadgeEl.textContent = scanning ? "Scanning..." : "Ready";
@@ -117,6 +141,59 @@ function render() {
     scanStatusEl.textContent = scanning ? "Scanning..." : "Ready";
     scanStatusEl.className = `status-pill ${scanning ? "info" : "neutral"}`.trim();
   }
+}
+
+function renderModelSummary() {
+  const live = state.live_model || "gemini-3.8-live";
+  const flash = state.flash_model || "gemini-3.8-flash";
+  modelLabelEl.textContent = `Live: ${live} · Vision: ${flash}`;
+}
+
+function populateSelect(selectEl, options, selectedValue) {
+  if (!selectEl) return;
+  const list = [...new Set([...(options || []), selectedValue].filter(Boolean))];
+  const existingValues = [...selectEl.options].map((o) => o.value).join("|");
+  const nextValues = list.join("|");
+  if (existingValues !== nextValues) {
+    selectEl.innerHTML = list
+      .map((modelId) => `<option value="${escapeHtml(modelId)}">${escapeHtml(modelId)}</option>`)
+      .join("");
+  }
+  if (selectedValue && selectEl.value !== selectedValue) {
+    selectEl.value = selectedValue;
+  }
+}
+
+function renderProbeList(listEl, results, activeModel) {
+  if (!listEl) return;
+  if (!results || !results.length) {
+    listEl.innerHTML = '<li class="empty-item">Not tested yet.</li>';
+    return;
+  }
+  listEl.innerHTML = results
+    .map((entry) => {
+      const ok = Boolean(entry.ok);
+      const isSelected = entry.model === activeModel;
+      const badgeText = ok ? `OK · ${entry.latency_ms}ms` : "Unavailable";
+      const titleAttr = entry.error ? ` title="${escapeHtml(entry.error)}"` : "";
+      return `
+        <li class="probe-row"${titleAttr}>
+          <span class="probe-model-name">${escapeHtml(entry.model)}${isSelected ? " (active)" : ""}</span>
+          <span class="probe-badge ${ok ? "ok" : "fail"}">${escapeHtml(badgeText)}</span>
+        </li>`;
+    })
+    .join("");
+}
+
+function renderSetupPanel() {
+  const available = state.available_models || {};
+  populateSelect(liveModelSelect, available.live_models, state.live_model);
+  populateSelect(flashModelSelect, available.flash_models, state.flash_model);
+  populateSelect(workflowModelSelect, available.flash_models, state.workflow_model);
+
+  const probe = state.model_probe_results || {};
+  renderProbeList(liveProbeListEl, probe.live, state.live_model);
+  renderProbeList(flashProbeListEl, probe.flash, state.flash_model);
 }
 
 function renderMetrics() {
@@ -325,12 +402,18 @@ async function createSession(resume = false) {
     sessionId = payload.session_id;
     sessionStorage.setItem("librarySessionId", sessionId);
     setState(payload.state || {});
-    const health = await api("/api/health");
-    modelLabelEl.textContent = `${health.live_model} · workflow ${health.model}`;
     setStatus(
       payload.has_api_key ? "Ready" : "API key required",
       payload.has_api_key ? "" : "danger"
     );
+    if (!payload.has_api_key) {
+      probeStatusText.textContent = "Enter your Gemini API key to test and enable models.";
+      if (typeof setupDialog?.showModal === "function" && !setupDialog.open) {
+        setupDialog.showModal();
+      }
+    } else if (!payload.state?.model_probe_results?.tested_at) {
+      runModelProbe("", { silent: true });
+    }
   } catch (error) {
     setStatus("Backend unavailable", "danger");
     appendSystem(error.message);
@@ -368,7 +451,11 @@ function connectLive() {
         setStatus("Connected", "");
         resolve();
       } else if (message.type === "session") {
-        modelLabelEl.textContent = `${message.model} · live sweep`;
+        setState({
+          live_model: message.model || state.live_model,
+          flash_model: message.flash_model || state.flash_model,
+          workflow_model: message.workflow_model || state.workflow_model,
+        });
       } else if (message.type === "processing") {
         setProcessing(Boolean(message.active));
       } else if (message.type === "transcript") {
@@ -635,10 +722,94 @@ function playPcm24(base64) {
   nextPlaybackTime = startAt + audioBuffer.duration;
 }
 
+async function runModelProbe(apiKeyValue = "", { silent = false } = {}) {
+  if (!sessionId) return;
+  probeModelsBtn.disabled = true;
+  if (!silent) {
+    probeStatusText.textContent = "Testing Live and Flash models...";
+  }
+  try {
+    const payload = await api(`/api/sessions/${encodeURIComponent(sessionId)}/probe`, {
+      method: "POST",
+      body: JSON.stringify({
+        api_key: apiKeyValue.trim() || null,
+        probe_flash: true,
+        probe_live: true,
+      }),
+    });
+    setState(payload.state || {});
+    setStatus(payload.has_api_key ? "Ready" : "API key required", payload.has_api_key ? "" : "danger");
+    const workingFlash = payload.probe?.working_flash?.length || 0;
+    const workingLive = payload.probe?.working_live?.length || 0;
+    probeStatusText.textContent =
+      `Tested models: ${workingLive} Live OK, ${workingFlash} Vision/OCR OK. ` +
+      `Active: ${payload.selected.live_model} / ${payload.selected.flash_model}`;
+    if (apiKeyValue.trim()) {
+      apiKeyInput.value = "";
+    }
+  } catch (error) {
+    probeStatusText.textContent = error.message;
+    if (!silent) {
+      appendSystem(`Model test failed: ${error.message}`);
+    }
+  } finally {
+    probeModelsBtn.disabled = false;
+  }
+}
+
+async function applyManualModelOverride() {
+  if (!sessionId) return;
+  applyModelsBtn.disabled = true;
+  overrideStatusText.textContent = "Applying selection...";
+  try {
+    const payload = await api(`/api/sessions/${encodeURIComponent(sessionId)}/models`, {
+      method: "POST",
+      body: JSON.stringify({
+        api_key: apiKeyInput.value.trim() || null,
+        live_model: liveModelSelect.value || null,
+        flash_model: flashModelSelect.value || null,
+        workflow_model: workflowModelSelect.value || null,
+      }),
+    });
+    setState(payload.state || {});
+    setStatus(payload.has_api_key ? "Ready" : "API key required", payload.has_api_key ? "" : "danger");
+    overrideStatusText.textContent = payload.reconnect_needed
+      ? `Updated. Reconnect live call to use ${payload.selected.live_model}.`
+      : `Active models updated for this session.`;
+    if (apiKeyInput.value.trim()) {
+      apiKeyInput.value = "";
+    }
+  } catch (error) {
+    overrideStatusText.textContent = error.message;
+  } finally {
+    applyModelsBtn.disabled = false;
+  }
+}
+
 micButton.addEventListener("click", () => (isRecording ? stopLiveVoice() : startLiveVoice()));
 muteButton.addEventListener("click", toggleMute);
 cameraButton.addEventListener("click", () => (cameraStream ? stopCamera() : startCamera()));
 newSweepButton.addEventListener("click", () => createSession(false));
+openSetupBtn?.addEventListener("click", () => {
+  overrideStatusText.textContent = "";
+  setupDialog?.showModal();
+});
+closeSetupBtn?.addEventListener("click", () => setupDialog?.close());
+toggleApiKeyBtn?.addEventListener("click", () => {
+  const hidden = apiKeyInput.type === "password";
+  apiKeyInput.type = hidden ? "text" : "password";
+  toggleApiKeyBtn.setAttribute("aria-pressed", String(hidden));
+  toggleApiKeyBtn.textContent = hidden ? "Hide" : "Show";
+  toggleApiKeyBtn.setAttribute("aria-label", hidden ? "Hide API key" : "Show API key");
+});
+apiKeyProbeForm?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  runModelProbe(apiKeyInput.value);
+});
+modelOverrideForm?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  applyManualModelOverride();
+});
 downloadPacketBtn.addEventListener("click", () => {
   if (!sessionId) return;
   window.location.assign(`${API_ORIGIN}/api/claim-packet/${encodeURIComponent(sessionId)}`);

@@ -339,10 +339,10 @@ def _final_packet_handler(ctx: InvocationContext) -> dict[str, Any]:
     )
 
 
-def create_inventory_agent() -> LlmAgent:
+def create_inventory_agent(model_id: str = MODEL) -> LlmAgent:
     return LlmAgent(
         name="InventoryAgent",
-        model=MODEL,
+        model=model_id,
         description="Extracts structured book and non-book item data from the transcript and detected items.",
         disallow_transfer_to_parent=True,
         disallow_transfer_to_peers=True,
@@ -356,12 +356,12 @@ def create_inventory_agent() -> LlmAgent:
     )
 
 
-def create_workflow() -> SequentialAgent:
+def create_workflow(model_id: str = MODEL) -> SequentialAgent:
     return SequentialAgent(
         name="library_claim_agent",
         description="Sequential validation and packet assembly workflow for home library insurance claims.",
         sub_agents=[
-            create_inventory_agent(),
+            create_inventory_agent(model_id=model_id),
             FunctionNode(
                 name="ValidateInventory",
                 description="Checks that all detected books have titles and flags missing titles or ISBNs.",
@@ -435,6 +435,7 @@ async def run_claim_workflow(
     *,
     session_id: str | None = None,
     user_id: str = "live-ui",
+    model_id: str | None = None,
     detected_books: list[dict[str, Any]] | None = None,
     non_book_items: list[dict[str, Any]] | None = None,
     room_measurements: dict[str, Any] | None = None,
@@ -468,9 +469,10 @@ async def run_claim_workflow(
             },
         )
     )
+    active_agent = create_workflow(model_id=model_id) if model_id and model_id != MODEL else root_agent
     runner = Runner(
         app_name=APP_NAME,
-        agent=root_agent,
+        agent=active_agent,
         session_service=session_service,
     )
     context_payload = {

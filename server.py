@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -78,13 +79,43 @@ MAX_SESSIONS = 32
 MAX_CAPTURED_FRAMES = 180
 MAX_MESSAGE_BYTES = 800_000
 
+FLASH_MODEL_CANDIDATES = [
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+]
+LIVE_MODEL_CANDIDATES = [
+    "gemini-3.8-live",
+    "gemini-3.8-live-extended-thinking",
+    "gemini-3.1-flash-live-preview",
+    "gemini-2.5-flash-native-audio-preview-12-2025",
+]
+
 
 class SessionResponse(BaseModel):
     session_id: str
     model: str
     live_model: str
+    flash_model: str
     has_api_key: bool
     state: dict[str, Any]
+
+
+class ProbeModelsRequest(BaseModel):
+    api_key: str | None = None
+    probe_flash: bool = True
+    probe_live: bool = True
+
+
+class ModelOverrideRequest(BaseModel):
+    api_key: str | None = None
+    live_model: str | None = None
+    flash_model: str | None = None
+    workflow_model: str | None = None
 
 
 @dataclass
@@ -108,7 +139,15 @@ class IntakeSession:
     camera_enabled: bool = False
     camera_mode_revision: int = 0
     packet_ready: bool = False
-    live_model: str | None = None
+    api_key: str | None = None
+    _session_client: Any = None
+    live_model: str | None = field(default_factory=lambda: LIVE_MODEL_ID)
+    flash_model: str = field(
+        default_factory=lambda: os.getenv("LIBRARY_FLASH_MODEL", "gemini-3.8-flash")
+    )
+    workflow_model: str = field(default_factory=lambda: os.getenv("LIBRARY_WORKFLOW_MODEL", MODEL))
+    model_probe_results: dict[str, Any] = field(default_factory=dict)
+    discovered_flash_models: list[str] = field(default_factory=list)
     owner: str = ""
     created_at: float = field(default_factory=time.monotonic)
     updated_at: float = field(default_factory=time.monotonic)
@@ -122,32 +161,51 @@ class IntakeSession:
 sessions: dict[str, IntakeSession] = {}
 
 
-def _has_api_key() -> bool:
+def _has_api_key(session: IntakeSession | None = None) -> bool:
+    if session is not None and session.api_key:
+        return True
     return bool(os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"))
 
 
-def _client():
+def _client(session: IntakeSession | None = None):
     global GENAI_CLIENT
-    if not _has_api_key():
+    if not _has_api_key(session):
         raise HTTPException(
             status_code=503,
             detail=(
-                "Missing GOOGLE_API_KEY. Add it to "
-                f"{APP_DIR / '.env'} and restart the server."
+                "Missing Gemini API key. Enter your API key in Setup & Models or add it to "
+                f"{APP_DIR / '.env'}."
             ),
         )
-    if os.getenv("GEMINI_API_KEY") and not os.getenv("GOOGLE_API_KEY"):
-        os.environ["GOOGLE_API_KEY"] = os.environ["GEMINI_API_KEY"]
     try:
         from google import genai
+        from google.genai import types
     except ImportError as exc:
         raise HTTPException(
             status_code=503,
             detail="Missing google-genai package. Run pip install -r requirements.txt.",
         ) from exc
+
+    if session is not None and session.api_key:
+        if session._session_client is None:
+            session._session_client = genai.Client(
+                api_key=session.api_key,
+                http_options=types.HttpOptions(timeout=25_000),
+            )
+        return session._session_client
+
+    if os.getenv("GEMINI_API_KEY") and not os.getenv("GOOGLE_API_KEY"):
+        os.environ["GOOGLE_API_KEY"] = os.environ["GEMINI_API_KEY"]
     if GENAI_CLIENT is None:
-        GENAI_CLIENT = genai.Client()
+        GENAI_CLIENT = genai.Client(http_options=types.HttpOptions(timeout=25_000))
     return GENAI_CLIENT
+
+
+async def _call_pipeline_fn(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Pass optional model_id/client only if the target callable accepts them."""
+    sig = inspect.signature(fn)
+    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters and v is not None}
+    return await fn(*args, **filtered)
 
 
 def _total_inventory_value(session: IntakeSession) -> float:
@@ -226,8 +284,20 @@ async def _detect_books_in_frame(session: IntakeSession) -> dict[str, Any]:
             session.frame_sampler.stored_frames.pop(0)
         session.frame_sampler.stored_frames.append(frame)
 
-        spines = await detect_spines(frame, frame_index=frame_index)
-        identifications = await identify_books_batch([spine.raw_text for spine in spines])
+        session_client = _client(session) if _has_api_key(session) else None
+        spines = await _call_pipeline_fn(
+            detect_spines,
+            frame,
+            frame_index=frame_index,
+            model_id=session.flash_model,
+            client=session_client,
+        )
+        identifications = await _call_pipeline_fn(
+            identify_books_batch,
+            [spine.raw_text for spine in spines],
+            model_id=session.flash_model,
+            client=session_client,
+        )
 
         new_books = 0
         new_titles: list[str] = []
@@ -249,6 +319,17 @@ async def _detect_books_in_frame(session: IntakeSession) -> dict[str, Any]:
     }
 
 
+def _available_models_payload(session: IntakeSession) -> dict[str, list[str]]:
+    flash_list = list(FLASH_MODEL_CANDIDATES)
+    for model_id in session.discovered_flash_models + [session.flash_model, session.workflow_model]:
+        if model_id and model_id not in flash_list:
+            flash_list.append(model_id)
+    live_list = list(LIVE_MODEL_CANDIDATES)
+    if session.live_model and session.live_model not in live_list:
+        live_list.append(session.live_model)
+    return {"flash_models": flash_list, "live_models": live_list}
+
+
 def _ui_state(session: IntakeSession) -> dict[str, Any]:
     workflow = session.last_workflow or build_initial_workflow_state(
         session_id=session.session_id,
@@ -260,8 +341,14 @@ def _ui_state(session: IntakeSession) -> dict[str, Any]:
     return {
         "session_id": session.session_id,
         "revision": session.revision,
-        "model": MODEL,
+        "model": session.workflow_model,
+        "workflow_model": session.workflow_model,
+        "flash_model": session.flash_model,
         "live_model": session.live_model or LIVE_MODEL_ID,
+        "has_api_key": _has_api_key(session),
+        "has_custom_api_key": bool(session.api_key),
+        "available_models": _available_models_payload(session),
+        "model_probe_results": session.model_probe_results,
         "sweep_active": session.sweep_active,
         "camera_enabled": session.camera_enabled,
         "book_count": len(session.detected_books),
@@ -398,8 +485,11 @@ def health() -> dict[str, Any]:
         "ok": True,
         "model": MODEL,
         "live_model": LIVE_MODEL_ID,
+        "flash_model": os.getenv("LIBRARY_FLASH_MODEL", "gemini-3.8-flash"),
         "has_api_key": _has_api_key(),
         "tools": TOOL_NAMES,
+        "flash_candidates": FLASH_MODEL_CANDIDATES,
+        "live_candidates": LIVE_MODEL_CANDIDATES,
     }
 
 
@@ -430,9 +520,10 @@ async def create_session(request: Request, response: Response) -> SessionRespons
     )
     return SessionResponse(
         session_id=session.session_id,
-        model=MODEL,
-        live_model=LIVE_MODEL_ID,
-        has_api_key=_has_api_key(),
+        model=session.workflow_model,
+        live_model=session.live_model or LIVE_MODEL_ID,
+        flash_model=session.flash_model,
+        has_api_key=_has_api_key(session),
         state=_ui_state(session),
     )
 
@@ -443,7 +534,183 @@ def get_session(session_id: str, request: Request) -> dict[str, Any]:
     return {
         "session_id": session.session_id,
         "state": _ui_state(session),
-        "has_api_key": _has_api_key(),
+        "has_api_key": _has_api_key(session),
+    }
+
+
+async def _probe_flash_model(client: Any, model_id: str) -> dict[str, Any]:
+    started = time.monotonic()
+    try:
+        async with asyncio.timeout(6.0):
+            await client.aio.models.generate_content(
+                model=model_id,
+                contents="Reply with OK.",
+            )
+        return {
+            "model": model_id,
+            "ok": True,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "model": model_id,
+            "ok": False,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "error": f"{type(exc).__name__}: {str(exc)[:180]}",
+        }
+
+
+async def _probe_live_model(client: Any, model_id: str) -> dict[str, Any]:
+    from google.genai import types
+
+    started = time.monotonic()
+    try:
+        config = types.LiveConnectConfig(response_modalities=["AUDIO"])
+        async with asyncio.timeout(5.0):
+            async with client.aio.live.connect(model=model_id, config=config):
+                pass
+        return {
+            "model": model_id,
+            "ok": True,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "model": model_id,
+            "ok": False,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "error": f"{type(exc).__name__}: {str(exc)[:180]}",
+        }
+
+
+def _discover_gemini_models(client: Any) -> list[str]:
+    try:
+        discovered: list[str] = []
+        for item in client.models.list():
+            name = str(getattr(item, "name", "") or "").removeprefix("models/")
+            actions = getattr(item, "supported_actions", None) or []
+            if name.startswith("gemini-") and "generateContent" in actions:
+                discovered.append(name)
+        return discovered
+    except Exception:
+        logger.debug("Model discovery skipped or failed", exc_info=True)
+        return []
+
+
+@app.post("/api/sessions/{session_id}/probe")
+async def probe_session_models(
+    session_id: str,
+    body: ProbeModelsRequest,
+    request: Request,
+) -> dict[str, Any]:
+    session = owned_session(session_id, request.cookies.get("library_owner"))
+    if body.api_key is not None and body.api_key.strip():
+        session.api_key = body.api_key.strip()
+        session._session_client = None
+
+    if not _has_api_key(session):
+        raise HTTPException(400, "Enter a Gemini API key first before testing models.")
+
+    client = _client(session)
+    flash_tasks = (
+        [_probe_flash_model(client, m) for m in FLASH_MODEL_CANDIDATES]
+        if body.probe_flash
+        else []
+    )
+    live_tasks = (
+        [_probe_live_model(client, m) for m in LIVE_MODEL_CANDIDATES]
+        if body.probe_live
+        else []
+    )
+    discovered_task = asyncio.to_thread(_discover_gemini_models, client)
+
+    all_flash, all_live, discovered = await asyncio.gather(
+        asyncio.gather(*flash_tasks) if flash_tasks else asyncio.sleep(0, result=[]),
+        asyncio.gather(*live_tasks) if live_tasks else asyncio.sleep(0, result=[]),
+        discovered_task,
+    )
+    if discovered:
+        session.discovered_flash_models = discovered
+
+    working_flash = [r["model"] for r in all_flash if r.get("ok")]
+    working_live = [r["model"] for r in all_live if r.get("ok")]
+
+    if working_flash:
+        session.flash_model = working_flash[0]
+        session.workflow_model = working_flash[0]
+    if working_live:
+        session.live_model = working_live[0]
+
+    session.model_probe_results = {
+        "tested_at": time.time(),
+        "flash": all_flash,
+        "live": all_live,
+        "working_flash": working_flash,
+        "working_live": working_live,
+    }
+    session.revision += 1
+
+    return {
+        "session_id": session.session_id,
+        "has_api_key": _has_api_key(session),
+        "selected": {
+            "live_model": session.live_model or LIVE_MODEL_ID,
+            "flash_model": session.flash_model,
+            "workflow_model": session.workflow_model,
+        },
+        "probe": session.model_probe_results,
+        "available_models": _available_models_payload(session),
+        "state": _ui_state(session),
+    }
+
+
+@app.post("/api/sessions/{session_id}/models")
+async def override_session_models(
+    session_id: str,
+    body: ModelOverrideRequest,
+    request: Request,
+) -> dict[str, Any]:
+    session = owned_session(session_id, request.cookies.get("library_owner"))
+    reconnect_needed = False
+
+    if body.api_key is not None:
+        trimmed_key = body.api_key.strip()
+        if trimmed_key and trimmed_key != session.api_key:
+            session.api_key = trimmed_key
+            session._session_client = None
+            reconnect_needed = True
+
+    if body.live_model is not None and body.live_model.strip():
+        next_live = body.live_model.strip()
+        if next_live != session.live_model:
+            session.live_model = next_live
+            reconnect_needed = True
+
+    if body.flash_model is not None and body.flash_model.strip():
+        session.flash_model = body.flash_model.strip()
+
+    if body.workflow_model is not None and body.workflow_model.strip():
+        session.workflow_model = body.workflow_model.strip()
+
+    session.revision += 1
+
+    if reconnect_needed and session.live_socket is not None:
+        with contextlib.suppress(Exception):
+            await session.live_socket.close(code=1000)
+
+    return {
+        "session_id": session.session_id,
+        "has_api_key": _has_api_key(session),
+        "reconnect_needed": reconnect_needed,
+        "selected": {
+            "live_model": session.live_model or LIVE_MODEL_ID,
+            "flash_model": session.flash_model,
+            "workflow_model": session.workflow_model,
+        },
+        "available_models": _available_models_payload(session),
+        "state": _ui_state(session),
     }
 
 
@@ -503,8 +770,9 @@ async def live_voice(websocket: WebSocket) -> None:
         await websocket.close(code=1008)
         return
 
+    active_live_model = session.live_model or LIVE_MODEL_ID
     session.live_socket = websocket
-    session.live_model = LIVE_MODEL_ID
+    session.live_model = active_live_model
     await websocket.accept()
 
     from google.genai import types
@@ -572,7 +840,7 @@ async def live_voice(websocket: WebSocket) -> None:
             "args": args,
             "phase": "running",
             "headline": tool_headline(name, args, None),
-            "model": LIVE_MODEL_ID,
+            "model": active_live_model,
         }
         await publish_tool(entry)
         urgent = False
@@ -661,8 +929,8 @@ async def live_voice(websocket: WebSocket) -> None:
         task.add_done_callback(lambda _done, key=str(fc.id): tool_tasks.pop(key, None))
 
     try:
-        if not _has_api_key():
-            await send({"type": "error", "message": "A Google API key is required in .env."})
+        if not _has_api_key(session):
+            await send({"type": "error", "message": "A Gemini API key is required. Open Setup & Models to enter one."})
             return
 
         history = [
@@ -677,13 +945,15 @@ async def live_voice(websocket: WebSocket) -> None:
             camera_enabled=session.camera_enabled,
             seed_history=bool(history),
         )
-        async with _client().aio.live.connect(model=LIVE_MODEL_ID, config=config) as live_session:
+        async with _client(session).aio.live.connect(model=active_live_model, config=config) as live_session:
             if history:
                 await live_session.send_client_content(turns=history, turn_complete=True)
             await send(
                 {
                     "type": "session",
-                    "model": LIVE_MODEL_ID,
+                    "model": active_live_model,
+                    "flash_model": session.flash_model,
+                    "workflow_model": session.workflow_model,
                     "tools": TOOL_NAMES,
                 }
             )
@@ -798,11 +1068,31 @@ async def live_voice(websocket: WebSocket) -> None:
                                 ):
                                     async def _run_background_frame(frame_bytes: bytes = data) -> None:
                                         async with session.frame_process_lock:
+                                            session_client = _client(session) if _has_api_key(session) else None
+
+                                            async def _detect_fn(fb: bytes, frame_index: int = 0):
+                                                return await _call_pipeline_fn(
+                                                    detect_spines,
+                                                    fb,
+                                                    frame_index=frame_index,
+                                                    model_id=session.flash_model,
+                                                    client=session_client,
+                                                )
+
+                                            async def _ocr_fn(texts: list[str]):
+                                                return await _call_pipeline_fn(
+                                                    identify_books_batch,
+                                                    texts,
+                                                    model_id=session.flash_model,
+                                                    client=session_client,
+                                                )
+
+                                            _ocr_fn.__name__ = "identify_books_batch"
                                             summary = await session.frame_sampler.process_frame(
                                                 frame_bytes,
                                                 session.book_tracker,
-                                                detect_spines,
-                                                identify_books_batch,
+                                                _detect_fn,
+                                                _ocr_fn,
                                             )
                                             if summary.get("new_books"):
                                                 session.revision += 1
