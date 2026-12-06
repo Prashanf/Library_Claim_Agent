@@ -7,6 +7,8 @@ const totalValueEl = document.querySelector("#totalValue");
 const nonBookCountEl = document.querySelector("#nonBookCount");
 const roomFloorEl = document.querySelector("#roomFloor");
 const pricedCountLabelEl = document.querySelector("#pricedCountLabel");
+const scaleStatusEl = document.querySelector("#scaleStatus");
+const roomSummaryEl = document.querySelector("#roomSummary");
 const scanStatusEl = document.querySelector("#scanStatus");
 const callStatusEl = document.querySelector("#callStatus");
 const sweepBadgeEl = document.querySelector("#sweepBadge");
@@ -74,6 +76,7 @@ let state = {
   books: [],
   non_book_items: [],
   room_measurements: {},
+  calibration: null,
   sweep_active: false,
   packet_ready: false,
   live_model: "gemini-3.8-live",
@@ -88,6 +91,7 @@ let state = {
 
 const toolLabels = {
   detect_books_in_frame: "Spine detector",
+  calibrate_scale: "Calibration",
   price_library: "Pricing",
   measure_room: "Measurement",
   log_non_book_item: "Item logger",
@@ -202,8 +206,34 @@ function renderMetrics() {
   totalValueEl.textContent = formatMoney(state.total_value);
   const priced = state.priced_count ?? (state.books || []).filter((b) => b.replacement_value != null).length;
   pricedCountLabelEl.textContent = `${priced} priced`;
-  const floor = state.room_measurements?.floor_area_m2;
+
+  const room = state.room_measurements || {};
+  const floor = room.floor_area_m2;
+  const wall = room.wall_area_m2;
   roomFloorEl.textContent = floor != null ? `${Number(floor).toFixed(1)} m²` : "—";
+
+  if (roomSummaryEl) {
+    if (floor != null && wall != null) {
+      roomSummaryEl.textContent = `Room: ~${Number(floor).toFixed(1)} m² floor, ~${Number(wall).toFixed(1)} m² walls`;
+    } else if (floor != null) {
+      roomSummaryEl.textContent = `Room: ~${Number(floor).toFixed(1)} m² floor`;
+    } else {
+      roomSummaryEl.textContent = "Room: pending sweep measurement";
+    }
+  }
+
+  if (scaleStatusEl) {
+    const cal = state.calibration;
+    const method = cal?.method || room.calibration_method;
+    if (method) {
+      const label = String(method).replaceAll("_", " ");
+      scaleStatusEl.textContent = `Scale: calibrated via ${label} ✓`;
+      scaleStatusEl.className = "status-pill";
+    } else {
+      scaleStatusEl.textContent = "Scale: not yet calibrated";
+      scaleStatusEl.className = "status-pill neutral";
+    }
+  }
 }
 
 function renderBooks() {
@@ -219,6 +249,10 @@ function renderBooks() {
       const isNew = !seenBookKeys.has(key);
       seenBookKeys.add(key);
       const author = book.author ? `by ${escapeHtml(book.author)}` : "Author unknown";
+      const dims =
+        book.spine_height_cm != null && book.spine_width_cm != null
+          ? `${Number(book.spine_height_cm).toFixed(1)} × ${Number(book.spine_width_cm).toFixed(1)} cm`
+          : "Dimensions pending";
       const timesSeen = Number(book.times_seen || 1);
       const seenLabel = `${timesSeen}× seen`;
       const price = book.replacement_value != null ? formatMoney(book.replacement_value) : "";
@@ -226,7 +260,7 @@ function renderBooks() {
         <li class="inventory-item ${isNew ? "book-new" : ""}">
           <div class="item-main">
             <span class="item-title">${escapeHtml(book.title || "Untitled book")}</span>
-            <span class="item-sub">${author}</span>
+            <span class="item-sub">${author} · <span class="dims-text">${escapeHtml(dims)}</span></span>
           </div>
           <div class="item-badges">
             <span class="seen-badge">${escapeHtml(seenLabel)}</span>
@@ -336,6 +370,7 @@ function handleInventoryUpdate(message) {
     books,
     non_book_items: message.non_book_items ?? state.non_book_items ?? [],
     room_measurements: message.room_measurements ?? state.room_measurements ?? {},
+    calibration: message.calibration !== undefined ? message.calibration : state.calibration,
     sweep_active: message.sweep_active !== undefined ? Boolean(message.sweep_active) : state.sweep_active,
     packet_ready: message.packet_ready !== undefined ? Boolean(message.packet_ready) : state.packet_ready,
   });
@@ -464,6 +499,14 @@ function connectLive() {
         applyToolEvent(message);
       } else if (message.type === "inventory_update") {
         handleInventoryUpdate(message);
+      } else if (message.type === "measurement_update") {
+        const data = message.data || {};
+        setState({
+          calibration: data.calibration !== undefined ? data.calibration : state.calibration,
+          room_measurements: data.room
+            ? { ...(state.room_measurements || {}), ...data.room, calibration_method: data.calibration?.method || state.room_measurements?.calibration_method }
+            : state.room_measurements,
+        });
       } else if (message.type === "state") {
         setState(message.state || {});
       } else if (message.type === "audio") {

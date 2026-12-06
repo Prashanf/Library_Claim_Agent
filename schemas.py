@@ -15,6 +15,7 @@ class BookItem(BaseModel):
     isbn: str | None = None
     spine_height_cm: float | None = None
     spine_width_cm: float | None = None
+    measurement_confidence: float | None = None
     replacement_value: float | None = None
     currency: str = "USD"
     price_source_url: str | None = None

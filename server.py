@@ -63,6 +63,15 @@ from live_tools import (  # noqa: E402
     scheduling_for,
     tool_headline,
 )
+from measurement import (  # noqa: E402
+    ScaleCalibration,
+    auto_calibrate,
+    calibrate_from_door,
+    calibrate_from_reference_object,
+    calibrate_from_shelf_spacing,
+    estimate_room_surfaces,
+    measure_spines,
+)
 from ocr_pipeline import identify_book, identify_books_batch  # noqa: E402
 from spine_detection import detect_spines  # noqa: E402
 
@@ -126,6 +135,8 @@ class IntakeSession:
     frames: list[bytes] = field(default_factory=list)
     prices: dict[str, Any] = field(default_factory=dict)
     room_measurements: dict[str, Any] = field(default_factory=dict)
+    calibration: ScaleCalibration | None = None
+    shelf_brand: str | None = None
     sweep_active: bool = False
     book_tracker: BookTracker = field(default_factory=BookTracker)
     frame_sampler: FrameSampler = field(default_factory=FrameSampler)
@@ -226,6 +237,32 @@ def _sync_session_inventory(session: IntakeSession) -> None:
     session.frames = session.frame_sampler.stored_frames
 
 
+def _apply_calibration_to_books(session: IntakeSession) -> tuple[int, float | None]:
+    if session.calibration is None:
+        return 0, None
+    inventory = session.book_tracker.get_inventory()
+    if not inventory:
+        return 0, None
+    measurements = measure_spines(inventory, session.calibration)
+    for m in measurements:
+        session.book_tracker.update_measurements(
+            m.book_id, m.height_cm, m.width_cm, m.confidence
+        )
+    avg_h = round(sum(m.height_cm for m in measurements) / len(measurements), 2)
+    return len(measurements), avg_h
+
+
+def _calibration_payload(session: IntakeSession) -> dict[str, Any] | None:
+    if session.calibration is None:
+        return None
+    return {
+        "method": session.calibration.method,
+        "pixels_per_cm": session.calibration.pixels_per_cm,
+        "confidence": session.calibration.confidence,
+        "reference_description": session.calibration.reference_description,
+    }
+
+
 def _inventory_payload(session: IntakeSession) -> dict[str, Any]:
     _sync_session_inventory(session)
     total_value = _total_inventory_value(session)
@@ -236,6 +273,9 @@ def _inventory_payload(session: IntakeSession) -> dict[str, Any]:
             "author": b.author,
             "times_seen": b.times_seen,
             "confidence": b.confidence,
+            "spine_height_cm": b.spine_height_cm,
+            "spine_width_cm": b.spine_width_cm,
+            "measurement_confidence": b.measurement_confidence,
         }
         for b in session.book_tracker.get_inventory()
     ]
@@ -251,6 +291,7 @@ def _inventory_payload(session: IntakeSession) -> dict[str, Any]:
         "books": session.detected_books,
         "non_book_items": session.non_book_items,
         "room_measurements": session.room_measurements,
+        "calibration": _calibration_payload(session),
         "sweep_active": session.sweep_active,
         "packet_ready": session.packet_ready,
         "data": {
@@ -258,6 +299,136 @@ def _inventory_payload(session: IntakeSession) -> dict[str, Any]:
             "total_count": session.book_tracker.get_count(),
             "total_value": total_value,
         },
+    }
+
+
+async def _calibrate_scale(
+    session: IntakeSession,
+    method: str = "credit_card",
+    shelf_brand: str | None = None,
+) -> dict[str, Any]:
+    """Calibrate pixels-per-cm once per session using a reference object or shelf brand."""
+    if shelf_brand:
+        session.shelf_brand = shelf_brand
+
+    frame = session.last_frame
+    if frame is None and session.frame_sampler.stored_frames:
+        frame = session.frame_sampler.stored_frames[-1]
+    elif frame is not None and time.monotonic() - session.last_frame_at > 12.0:
+        frame = session.frame_sampler.stored_frames[-1] if session.frame_sampler.stored_frames else frame
+
+    if frame is None:
+        return {
+            "success": False,
+            "message": "No camera frame available yet. Ask the user to turn on the camera and show the reference object.",
+        }
+
+    session_client = _client(session) if _has_api_key(session) else None
+    normalized_method = (method or "credit_card").strip().lower()
+
+    if normalized_method == "shelf_brand" or shelf_brand:
+        cal = await _call_pipeline_fn(
+            calibrate_from_shelf_spacing,
+            frame,
+            shelf_brand=shelf_brand,
+            model_id=session.flash_model,
+            client=session_client,
+        )
+    elif normalized_method == "door_frame":
+        cal = await _call_pipeline_fn(
+            calibrate_from_door,
+            frame,
+            model_id=session.flash_model,
+            client=session_client,
+        )
+    else:
+        cal = await _call_pipeline_fn(
+            calibrate_from_reference_object,
+            frame,
+            object_type=normalized_method,
+            model_id=session.flash_model,
+            client=session_client,
+        )
+
+    if cal is None:
+        label = normalized_method.replace("_", " ")
+        return {
+            "success": False,
+            "message": f"Could not detect a {label} in the current frame. Please hold it closer to the camera.",
+        }
+
+    session.calibration = cal
+    session.room_measurements["calibration_method"] = cal.method
+    spines_measured, _ = _apply_calibration_to_books(session)
+    _sync_session_inventory(session)
+    session.revision += 1
+
+    return {
+        "success": True,
+        "method": cal.method,
+        "pixels_per_cm": cal.pixels_per_cm,
+        "confidence": cal.confidence,
+        "reference_description": cal.reference_description,
+        "spines_measured": spines_measured,
+    }
+
+
+async def _measure_room(
+    session: IntakeSession,
+    user_room_size: str | None = None,
+) -> dict[str, Any]:
+    """Calibrate scale if needed, measure all tracked book spines in cm, and estimate room areas."""
+    frames = list(session.frame_sampler.stored_frames)
+    if session.last_frame is not None and (not frames or frames[-1] != session.last_frame):
+        frames.append(session.last_frame)
+
+    session_client = _client(session) if _has_api_key(session) else None
+
+    if session.calibration is None:
+        session.calibration = await _call_pipeline_fn(
+            auto_calibrate,
+            frames,
+            shelf_brand=session.shelf_brand,
+            model_id=session.flash_model,
+            client=session_client,
+        )
+
+    calibration = session.calibration
+    spines_measured, avg_book_height_cm = _apply_calibration_to_books(session)
+
+    room_estimate = await _call_pipeline_fn(
+        estimate_room_surfaces,
+        frames,
+        calibration,
+        user_room_size=user_room_size,
+        model_id=session.flash_model,
+        client=session_client,
+    )
+
+    session.room_measurements = {
+        "floor_area_m2": room_estimate.floor_area_m2,
+        "wall_area_m2": room_estimate.wall_area_m2,
+        "room_width_m": room_estimate.room_width_m,
+        "room_depth_m": room_estimate.room_depth_m,
+        "ceiling_height_m": room_estimate.ceiling_height_m,
+        "wall_count": room_estimate.wall_count,
+        "calibration_method": room_estimate.calibration_method,
+        "confidence": room_estimate.confidence,
+    }
+    _sync_session_inventory(session)
+    session.revision += 1
+
+    return {
+        "calibration_method": calibration.method,
+        "calibration_confidence": calibration.confidence,
+        "spines_measured": spines_measured,
+        "avg_book_height_cm": avg_book_height_cm,
+        "floor_area_m2": room_estimate.floor_area_m2,
+        "wall_area_m2": room_estimate.wall_area_m2,
+        "room_width_m": room_estimate.room_width_m,
+        "room_depth_m": room_estimate.room_depth_m,
+        "ceiling_height_m": room_estimate.ceiling_height_m,
+        "confidence": room_estimate.confidence,
     }
 
 
@@ -307,6 +478,7 @@ async def _detect_books_in_frame(session: IntakeSession) -> dict[str, Any]:
                 new_books += 1
                 new_titles.append(tracked.title)
 
+        _apply_calibration_to_books(session)
         _sync_session_inventory(session)
         session.revision += 1
 
@@ -358,6 +530,7 @@ def _ui_state(session: IntakeSession) -> dict[str, Any]:
         "books": session.detected_books,
         "non_book_items": session.non_book_items,
         "room_measurements": session.room_measurements,
+        "calibration": _calibration_payload(session),
         "packet_ready": session.packet_ready,
         "transcript": session.transcript,
         "tool_activity": session.tool_activity[-12:],
@@ -847,12 +1020,46 @@ async def live_voice(websocket: WebSocket) -> None:
         try:
             if name == "detect_books_in_frame":
                 result: dict[str, Any] = await _detect_books_in_frame(session)
+            elif name == "calibrate_scale":
+                result = await _calibrate_scale(
+                    session,
+                    method=str(args.get("method") or "credit_card"),
+                    shelf_brand=args.get("shelf_brand"),
+                )
+                if result.get("success") and session.calibration is not None:
+                    await send(
+                        {
+                            "type": "measurement_update",
+                            "data": {
+                                "calibration": _calibration_payload(session),
+                                "room": session.room_measurements or None,
+                                "books_measured": result.get("spines_measured", 0),
+                            },
+                        }
+                    )
             elif name == "price_library":
                 logger.info("pricing not implemented")
                 result = {"status": "not_ready"}
             elif name == "measure_room":
-                logger.info("measurement not implemented")
-                result = {"status": "not_ready"}
+                result = await _measure_room(
+                    session,
+                    user_room_size=args.get("user_room_size"),
+                )
+                if session.calibration is not None:
+                    await send(
+                        {
+                            "type": "measurement_update",
+                            "data": {
+                                "calibration": _calibration_payload(session),
+                                "room": {
+                                    "floor_area_m2": result.get("floor_area_m2"),
+                                    "wall_area_m2": result.get("wall_area_m2"),
+                                    "ceiling_height_m": result.get("ceiling_height_m"),
+                                },
+                                "books_measured": result.get("spines_measured", 0),
+                            },
+                        }
+                    )
             elif name == "log_non_book_item":
                 category = str(args.get("category") or "other").strip()
                 description = str(args.get("description") or "").strip()
@@ -1096,6 +1303,7 @@ async def live_voice(websocket: WebSocket) -> None:
                                             )
                                             if summary.get("new_books"):
                                                 session.revision += 1
+                                            _apply_calibration_to_books(session)
                                             await send(_inventory_payload(session))
                                             await send({"type": "state", "state": _ui_state(session)})
 

@@ -13,6 +13,7 @@ VOICE_NAME = os.getenv("LIBRARY_VOICE", "Kore")
 
 TOOL_NAMES = [
     "detect_books_in_frame",
+    "calibrate_scale",
     "price_library",
     "measure_room",
     "log_non_book_item",
@@ -25,14 +26,20 @@ Speak naturally, warmly, and concisely. Guide the policyholder step-by-step thro
 
 Your workflow:
 1. Greet the policyholder briefly and explain that you will guide them through inventorying and valuing their home library in a quick camera sweep.
-2. Ask them to turn on their camera, start at one end of the room, and slowly pan their phone camera across each bookshelf from left to right, shelf by shelf.
-3. As soon as bookshelves come into view on the camera feed, call `detect_books_in_frame` automatically in the background while continuing the conversation.
-4. Narrate your progress regularly as results arrive (for example: "I've found X books so far across these shelves").
-5. When you spot items on the shelves that are not books (such as frames, electronics, collectibles, trophies, or decor), ask about them naturally ("I see some items that aren't books — can you describe them?") and call `log_non_book_item` with the category, description, and estimated value if known.
-6. During the sweep, ask one calibration question so room and spine measurements can be scaled accurately ("Can you show me a credit card next to the shelf for scale?" or confirm a standard bookcase brand or visible door frame).
-7. Once books are detected, call `price_library` in the background to retrieve replacement values from verifiable sources.
-8. When the policyholder finishes panning the room, call `measure_room` to estimate floor and wall areas from the captured sweep frames.
-9. Finally, call `generate_claim_packet` to compile the complete structured claim packet and announce the summary and total replacement value.
+2. Ask them to turn on their camera, and ask for a scale reference early in the sweep:
+   "For accurate measurements, could you hold a credit card or ruler next to the books for a moment?"
+3. When the user shows a reference object, call `calibrate_scale` with the appropriate method (`credit_card`, `ruler`, `dollar_bill`, or `door_frame`).
+   If the user mentions their bookshelf brand (for example, "this is an IKEA Billy"), call `calibrate_scale` with `method="shelf_brand"` and `shelf_brand="ikea_billy"`.
+   If calibration fails, reassure them: "No worries, I'll use the shelf dimensions to estimate. Let's continue with the sweep."
+4. Ask them to start at one end of the room and slowly pan their phone camera across each bookshelf from left to right, shelf by shelf.
+5. As soon as bookshelves come into view on the camera feed, call `detect_books_in_frame` automatically in the background while continuing the conversation.
+6. Narrate your progress regularly as results arrive (for example: "I've found X books so far across these shelves").
+7. When you spot items on the shelves that are not books (such as frames, electronics, collectibles, trophies, or decor), ask about them naturally ("I see some items that aren't books — can you describe them?") and call `log_non_book_item` with the category, description, and estimated value if known.
+8. Once books are detected, call `price_library` in the background to retrieve replacement values from verifiable sources.
+9. After the full sweep, call `measure_room` to calculate spine dimensions in cm and room floor/wall dimensions. Report measurement results naturally:
+   "The room appears to be about 4 by 5 meters, so roughly 20 square meters of floor space."
+   If visual room confidence is low, ask the policyholder whether the room is roughly a small study, medium bedroom, or large living room and call `measure_room` with `user_room_size`.
+10. Finally, call `generate_claim_packet` to compile the complete structured claim packet and announce the summary and total replacement value.
 
 Important rules:
 - All tools run in the background (NON_BLOCKING). Keep talking naturally with the user while tools execute.
@@ -82,8 +89,36 @@ def tool_declarations() -> list[types.Tool]:
     measure_room = types.FunctionDeclaration(
         name="measure_room",
         description=(
-            "Estimate spine dimensions, floor area, and wall area from the captured sweep "
+            "Estimate spine dimensions in cm, floor area, and wall area from the captured sweep "
             "camera frames."
+        ),
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "user_room_size": _string_param(
+                    "Optional verbal room size fallback if asked: 'small_study', 'medium_bedroom', or 'large_living_room'."
+                )
+            },
+        ),
+        behavior=types.Behavior.NON_BLOCKING,
+    )
+    calibrate_scale = types.FunctionDeclaration(
+        name="calibrate_scale",
+        description=(
+            "Detect a reference object (credit card, ruler, dollar bill) or shelf brand in the "
+            "current camera frame to calibrate measurements. Call this when the user shows a "
+            "reference object or states their bookshelf brand."
+        ),
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "method": _string_param(
+                    "Type of reference object or method: 'credit_card', 'ruler', 'dollar_bill', 'a4_paper', 'door_frame', or 'shelf_brand'"
+                ),
+                "shelf_brand": _string_param(
+                    "If method is shelf_brand, the brand name (e.g., 'ikea_billy', 'ikea_kallax')"
+                ),
+            },
         ),
         behavior=types.Behavior.NON_BLOCKING,
     )
@@ -123,6 +158,7 @@ def tool_declarations() -> list[types.Tool]:
         types.Tool(
             function_declarations=[
                 detect_books,
+                calibrate_scale,
                 price_library,
                 measure_room,
                 log_non_book_item,
@@ -205,6 +241,13 @@ def tool_headline(name: str, args: dict[str, Any], result: dict[str, Any] | None
         total = result.get("total_unique_books", found)
         new_count = result.get("new_books", 0)
         return f"Detected {found} spine(s) (+{new_count} new, {total} total)"
+    if name == "calibrate_scale":
+        method = str(args.get("method") or "credit_card").replace("_", " ")
+        if result is None:
+            return f"Calibrating scale ({method})"
+        if result.get("success"):
+            return f"Calibrated via {result.get('method', method)} ({result.get('pixels_per_cm')} px/cm)"
+        return str(result.get("message") or "Scale calibration not detected")
     if name == "price_library":
         if result is None:
             return "Looking up book prices"
@@ -212,6 +255,9 @@ def tool_headline(name: str, args: dict[str, Any], result: dict[str, Any] | None
     if name == "measure_room":
         if result is None:
             return "Measuring room dimensions"
+        floor = result.get("floor_area_m2")
+        if floor is not None:
+            return f"Floor ~{floor} m², Walls ~{result.get('wall_area_m2')} m²"
         return f"Measurement status: {result.get('status', 'done')}"
     if name == "log_non_book_item":
         desc = str(args.get("description") or args.get("category") or "item").strip()

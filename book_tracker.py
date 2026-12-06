@@ -35,6 +35,9 @@ class TrackedBook:
     raw_texts: list[str] = field(default_factory=list)
     spine_height_px: int = 0
     spine_width_px: int = 0
+    spine_height_cm: float | None = None
+    spine_width_cm: float | None = None
+    measurement_confidence: float | None = None
     frame_indices: list[int] = field(default_factory=list)
     confidence: float = 0.0
     times_seen: int = 0
@@ -47,6 +50,9 @@ class TrackedBook:
             "raw_texts": list(self.raw_texts),
             "spine_height_px": self.spine_height_px,
             "spine_width_px": self.spine_width_px,
+            "spine_height_cm": self.spine_height_cm,
+            "spine_width_cm": self.spine_width_cm,
+            "measurement_confidence": self.measurement_confidence,
             "frame_indices": list(self.frame_indices),
             "confidence": self.confidence,
             "times_seen": self.times_seen,
@@ -173,6 +179,22 @@ class BookTracker:
         self.books.append(book)
         logger.info("Tracked new book %s (%r by %s)", book.book_id, book.title, book.author)
         return book, True
+
+    def update_measurements(
+        self,
+        book_id: str,
+        height_cm: float,
+        width_cm: float,
+        confidence: float,
+    ) -> bool:
+        """Find the tracked book by ID and set its real-world cm measurements."""
+        for book in self.books:
+            if book.book_id == book_id:
+                book.spine_height_cm = height_cm
+                book.spine_width_cm = width_cm
+                book.measurement_confidence = confidence
+                return True
+        return False
 
     def get_inventory(self) -> list[TrackedBook]:
         """Return all tracked books sorted by book_id."""
