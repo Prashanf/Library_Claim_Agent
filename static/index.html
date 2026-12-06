@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Library Contents Claim Agent</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="top-bar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div class="brand-copy">
+            <h1>Library Contents Claim Agent</h1>
+            <p id="modelLabel" class="brand-sub">Connecting to Gemini Live</p>
+          </div>
+        </div>
+        <div class="header-actions">
+          <span id="callStatus" class="status-pill neutral" role="status" aria-live="polite">Connecting</span>
+          <button
+            id="downloadPacketBtn"
+            class="primary-button"
+            type="button"
+            disabled
+            aria-describedby="packetStatusHint"
+          >
+            Download Claim Packet
+          </button>
+          <span id="packetStatusHint" class="visually-hidden">
+            Available once the library sweep and claim packet generation are complete.
+          </span>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <section class="stage-column" aria-label="Camera viewfinder and voice controls">
+          <div class="card viewfinder-card">
+            <div class="card-head">
+              <h2 class="card-title">Shelf Camera Viewfinder</h2>
+              <span id="sweepBadge" class="status-pill neutral">Sweep idle</span>
+            </div>
+
+            <div class="camera-stage" id="cameraStage">
+              <video id="cameraPreview" autoplay muted playsinline></video>
+              <div id="cameraPlaceholder" class="camera-placeholder">
+                <p class="placeholder-title">Camera is off</p>
+                <p class="placeholder-sub">
+                  Tap <strong>Camera</strong> to start your library sweep, then pan slowly across each shelf.
+                </p>
+              </div>
+              <span id="cameraTag" class="camera-tag" hidden>
+                <span class="rec-dot" aria-hidden="true"></span>
+                Agent is watching
+              </span>
+            </div>
+
+            <div class="controls" role="group" aria-label="Call and camera controls">
+              <button
+                id="micButton"
+                class="control-button"
+                type="button"
+                aria-pressed="false"
+              >
+                <span class="icon-mic" aria-hidden="true"></span>
+                <span class="control-label">Talk</span>
+              </button>
+
+              <button
+                id="muteButton"
+                class="control-button"
+                type="button"
+                aria-pressed="false"
+                disabled
+              >
+                <span class="icon-mute" aria-hidden="true"></span>
+                <span class="control-label">Mute</span>
+              </button>
+
+              <button
+                id="cameraButton"
+                class="control-button"
+                type="button"
+                aria-pressed="false"
+              >
+                <span class="icon-camera" aria-hidden="true"></span>
+                <span class="control-label">Camera</span>
+              </button>
+
+              <button
+                id="newSweepButton"
+                class="control-button subtle"
+                type="button"
+              >
+                <span class="icon-new" aria-hidden="true"></span>
+                <span class="control-label">New sweep</span>
+              </button>
+            </div>
+          </div>
+
+          <section class="card transcript-card" aria-label="Voice conversation transcript">
+            <div class="card-head">
+              <h2 class="card-title">Live Conversation</h2>
+              <span id="processingIndicator" class="status-pill info" hidden>Processing</span>
+            </div>
+
+            <div
+              id="transcript"
+              class="transcript"
+              aria-live="polite"
+              tabindex="0"
+              role="region"
+              aria-label="Conversation transcript"
+            ></div>
+
+            <form id="textForm" class="text-entry">
+              <label for="textInput" class="visually-hidden">Type a message to the agent</label>
+              <input
+                id="textInput"
+                type="text"
+                autocomplete="off"
+                placeholder="Or type a response to the agent..."
+              />
+              <button type="submit" class="send-button">Send</button>
+            </form>
+          </section>
+        </section>
+
+        <aside class="inventory-column" aria-label="Live library inventory">
+          <section class="card summary-card">
+            <h2 class="card-title">Inventory Summary</h2>
+            <div class="metrics-grid">
+              <div class="metric-box">
+                <span class="metric-label">Books Found</span>
+                <strong id="bookCount" class="metric-value">0</strong>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">Total Value</span>
+                <strong id="totalValue" class="metric-value">$0.00</strong>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">Non-Book Items</span>
+                <strong id="nonBookCount" class="metric-value">0</strong>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">Room Floor</span>
+                <strong id="roomFloor" class="metric-value">—</strong>
+              </div>
+            </div>
+          </section>
+
+          <section class="card books-card">
+            <div class="card-head">
+              <h2 class="card-title">Detected Books</h2>
+              <span id="pricedCountLabel" class="card-hint">0 priced</span>
+            </div>
+            <ul id="booksList" class="inventory-list" tabindex="0" aria-label="Detected books list">
+              <li class="empty-item">No books detected yet. Pan slowly across your shelves with the camera on.</li>
+            </ul>
+          </section>
+
+          <section class="card nonbook-card">
+            <div class="card-head">
+              <h2 class="card-title">Non-Book Items</h2>
+              <span class="card-hint">Verbal &amp; vision</span>
+            </div>
+            <ul id="nonBookList" class="inventory-list compact" tabindex="0" aria-label="Non-book items list">
+              <li class="empty-item">No non-book items logged yet.</li>
+            </ul>
+          </section>
+
+          <section class="card pipeline-card">
+            <div class="card-head">
+              <h2 class="card-title">Background Pipelines</h2>
+              <span class="card-hint">Non-blocking tools</span>
+            </div>
+            <ul id="teamFeed" class="team-feed" tabindex="0" aria-label="Background tool activity">
+              <li class="empty-item">Spine detection, pricing, and measurement calls appear here.</li>
+            </ul>
+          </section>
+        </aside>
+      </main>
+    </div>
+
+    <canvas id="frameCanvas" hidden></canvas>
+    <script src="/static/app.js"></script>
+  </body>
+</html>

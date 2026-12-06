@@ -1,0 +1,636 @@
+const transcriptEl = document.querySelector("#transcript");
+const booksListEl = document.querySelector("#booksList");
+const nonBookListEl = document.querySelector("#nonBookList");
+const teamFeedEl = document.querySelector("#teamFeed");
+const bookCountEl = document.querySelector("#bookCount");
+const totalValueEl = document.querySelector("#totalValue");
+const nonBookCountEl = document.querySelector("#nonBookCount");
+const roomFloorEl = document.querySelector("#roomFloor");
+const pricedCountLabelEl = document.querySelector("#pricedCountLabel");
+const callStatusEl = document.querySelector("#callStatus");
+const sweepBadgeEl = document.querySelector("#sweepBadge");
+const modelLabelEl = document.querySelector("#modelLabel");
+const processingIndicatorEl = document.querySelector("#processingIndicator");
+const micButton = document.querySelector("#micButton");
+const muteButton = document.querySelector("#muteButton");
+const cameraButton = document.querySelector("#cameraButton");
+const newSweepButton = document.querySelector("#newSweepButton");
+const downloadPacketBtn = document.querySelector("#downloadPacketBtn");
+const cameraPreview = document.querySelector("#cameraPreview");
+const cameraPlaceholder = document.querySelector("#cameraPlaceholder");
+const cameraTag = document.querySelector("#cameraTag");
+const frameCanvas = document.querySelector("#frameCanvas");
+const textForm = document.querySelector("#textForm");
+const textInput = document.querySelector("#textInput");
+
+const DEFAULT_API_ORIGIN = "http://127.0.0.1:4177";
+const API_ORIGIN = window.location.protocol === "file:" ? DEFAULT_API_ORIGIN : window.location.origin;
+const WS_ORIGIN = API_ORIGIN.replace(/^http/, "ws");
+const FRAME_INTERVAL_MS = 500;
+const FRAME_WIDTH = 640;
+
+let liveSocket = null;
+let connectionPromise = null;
+let generation = 0;
+let micPending = false;
+let cameraPending = false;
+let resetting = false;
+let isRecording = false;
+let isMuted = false;
+
+let audioContext = null;
+let inputProcessor = null;
+let inputSource = null;
+let audioStream = null;
+let cameraStream = null;
+let frameTimer = null;
+let nextPlaybackTime = 0;
+const playbackSources = new Set();
+
+let sessionId = null;
+let state = {
+  book_count: 0,
+  non_book_count: 0,
+  priced_count: 0,
+  total_value: 0,
+  books: [],
+  non_book_items: [],
+  room_measurements: {},
+  sweep_active: false,
+  packet_ready: false,
+  transcript: [],
+  tool_activity: [],
+};
+
+const toolLabels = {
+  detect_books_in_frame: "Spine detector",
+  price_library: "Pricing",
+  measure_room: "Measurement",
+  log_non_book_item: "Item logger",
+  generate_claim_packet: "Packet builder",
+};
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#039;");
+}
+
+function formatMoney(value) {
+  const num = Number(value || 0);
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+  }).format(Number.isFinite(num) ? num : 0);
+}
+
+function setStatus(text, tone = "") {
+  callStatusEl.textContent = text;
+  callStatusEl.className = `status-pill ${tone}`.trim();
+}
+
+function setProcessing(active) {
+  processingIndicatorEl.hidden = !active;
+}
+
+function setState(patch) {
+  state = { ...state, ...patch };
+  render();
+}
+
+function render() {
+  renderMetrics();
+  renderBooks();
+  renderNonBooks();
+  renderTranscript();
+  renderTeam();
+  downloadPacketBtn.disabled = !state.packet_ready || !sessionId;
+  sweepBadgeEl.textContent = state.sweep_active ? "Sweep active" : "Sweep idle";
+  sweepBadgeEl.className = `status-pill ${state.sweep_active ? "" : "neutral"}`.trim();
+}
+
+function renderMetrics() {
+  bookCountEl.textContent = String(state.book_count ?? (state.books || []).length);
+  nonBookCountEl.textContent = String(state.non_book_count ?? (state.non_book_items || []).length);
+  totalValueEl.textContent = formatMoney(state.total_value);
+  const priced = state.priced_count ?? (state.books || []).filter((b) => b.replacement_value != null).length;
+  pricedCountLabelEl.textContent = `${priced} priced`;
+  const floor = state.room_measurements?.floor_area_m2;
+  roomFloorEl.textContent = floor != null ? `${Number(floor).toFixed(1)} m²` : "—";
+}
+
+function renderBooks() {
+  const books = state.books || [];
+  if (!books.length) {
+    booksListEl.innerHTML =
+      '<li class="empty-item">No books detected yet. Pan slowly across your shelves with the camera on.</li>';
+    return;
+  }
+  booksListEl.innerHTML = books
+    .map((book) => {
+      const author = book.author ? `by ${escapeHtml(book.author)}` : "Author pending";
+      const price = book.replacement_value != null ? formatMoney(book.replacement_value) : "Unpriced";
+      return `
+        <li class="inventory-item">
+          <div class="item-main">
+            <span class="item-title">${escapeHtml(book.title || "Untitled book")}</span>
+            <span class="item-sub">${author}</span>
+          </div>
+          <span class="item-price">${escapeHtml(price)}</span>
+        </li>`;
+    })
+    .join("");
+}
+
+function renderNonBooks() {
+  const items = state.non_book_items || [];
+  if (!items.length) {
+    nonBookListEl.innerHTML = '<li class="empty-item">No non-book items logged yet.</li>';
+    return;
+  }
+  nonBookListEl.innerHTML = items
+    .map((item) => {
+      const est = item.estimated_value != null ? formatMoney(item.estimated_value) : "Est. pending";
+      return `
+        <li class="inventory-item">
+          <div class="item-main">
+            <span class="item-title">${escapeHtml(item.description || item.category)}</span>
+            <span class="item-sub">${escapeHtml(item.category || "other")} · ${escapeHtml(item.source || "verbal")}</span>
+          </div>
+          <span class="item-price">${escapeHtml(est)}</span>
+        </li>`;
+    })
+    .join("");
+}
+
+function renderTranscript() {
+  const turns = state.transcript || [];
+  transcriptEl.innerHTML = turns
+    .map((turn) => {
+      const isAgent = turn.speaker === "Agent";
+      const isSystem = turn.speaker === "System";
+      const cls = isAgent ? "agent" : isSystem ? "system" : "user";
+      const who = isAgent ? "AI" : isSystem ? "!" : "You";
+      return `<article class="turn ${cls}"><span class="who">${who}</span><p>${escapeHtml(turn.text)}</p></article>`;
+    })
+    .join("");
+  transcriptEl.scrollTop = transcriptEl.scrollHeight;
+}
+
+function renderTeam() {
+  const activity = [...(state.tool_activity || [])].slice(-6).reverse();
+  if (!activity.length) {
+    teamFeedEl.innerHTML =
+      '<li class="empty-item">Spine detection, pricing, and measurement calls appear here.</li>';
+    return;
+  }
+  teamFeedEl.innerHTML = activity
+    .map((item) => {
+      const phase = item.phase || "running";
+      const label = toolLabels[item.name] || item.name;
+      const meta =
+        phase === "running"
+          ? "running"
+          : item.duration_ms != null
+          ? `${item.duration_ms} ms`
+          : phase;
+      return `
+        <li>
+          <span class="team-left">
+            <span class="team-dot ${escapeHtml(phase)}"></span>
+            <span><span class="team-name">${escapeHtml(label)}</span> · ${escapeHtml(item.headline || "")}</span>
+          </span>
+          <span class="team-meta">${escapeHtml(meta)}</span>
+        </li>`;
+    })
+    .join("");
+}
+
+function appendSystem(text) {
+  setState({
+    transcript: [...(state.transcript || []), { id: crypto.randomUUID(), speaker: "System", text }],
+  });
+}
+
+function upsertStreamingTurn(speaker, text, final = false, id = crypto.randomUUID()) {
+  if (!String(text || "").trim()) return;
+  const transcript = [...(state.transcript || [])];
+  const index = transcript.findIndex((turn) => turn.id === id);
+  const turn = { id, speaker, text, streaming: !final };
+  if (index >= 0) transcript[index] = turn;
+  else transcript.push(turn);
+  setState({ transcript });
+}
+
+function applyToolEvent(message) {
+  const { type: _type, ...entry } = message;
+  const others = (state.tool_activity || []).filter((item) => item.id !== entry.id);
+  setState({ tool_activity: [...others, entry] });
+}
+
+function handleInventoryUpdate(message) {
+  setState({
+    book_count: message.book_count ?? 0,
+    non_book_count: message.non_book_count ?? 0,
+    priced_count: message.priced_count ?? 0,
+    total_value: message.total_value ?? 0,
+    books: message.books || [],
+    non_book_items: message.non_book_items || [],
+    room_measurements: message.room_measurements || {},
+    sweep_active: Boolean(message.sweep_active),
+    packet_ready: Boolean(message.packet_ready),
+  });
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(`${API_ORIGIN}${path}`, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(payload.detail || `Request failed with status ${response.status}`);
+  }
+  return payload;
+}
+
+function stopPlayback() {
+  for (const source of playbackSources) {
+    try {
+      source.stop();
+    } catch (_) {}
+  }
+  playbackSources.clear();
+  nextPlaybackTime = audioContext?.currentTime || 0;
+}
+
+function disconnectLive() {
+  generation += 1;
+  const socket = liveSocket;
+  liveSocket = null;
+  connectionPromise = null;
+  stopLiveVoice(false);
+  stopCamera();
+  stopPlayback();
+  if (socket) socket.close();
+  setProcessing(false);
+}
+
+async function createSession(resume = false) {
+  if (resetting) return;
+  resetting = true;
+  newSweepButton.disabled = true;
+  const previous = sessionId || sessionStorage.getItem("librarySessionId");
+  disconnectLive();
+  const epoch = generation;
+  setStatus("Connecting", "neutral");
+  sessionId = null;
+
+  try {
+    let payload;
+    if (resume && previous) {
+      try {
+        payload = await api(`/api/sessions/${previous}`);
+      } catch (_) {
+        sessionStorage.removeItem("librarySessionId");
+      }
+    } else if (previous) {
+      await api(`/api/sessions/${previous}`, { method: "DELETE" }).catch(() => {});
+    }
+    payload = payload || (await api("/api/sessions", { method: "POST" }));
+    if (epoch !== generation) return;
+    sessionId = payload.session_id;
+    sessionStorage.setItem("librarySessionId", sessionId);
+    setState(payload.state || {});
+    const health = await api("/api/health");
+    modelLabelEl.textContent = `${health.live_model} · workflow ${health.model}`;
+    setStatus(
+      payload.has_api_key ? "Ready" : "API key required",
+      payload.has_api_key ? "" : "danger"
+    );
+  } catch (error) {
+    setStatus("Backend unavailable", "danger");
+    appendSystem(error.message);
+  } finally {
+    resetting = false;
+    newSweepButton.disabled = false;
+  }
+}
+
+function connectLive() {
+  if (connectionPromise) return connectionPromise;
+  if (!sessionId || resetting) {
+    return Promise.reject(new Error("Wait for the session to initialize."));
+  }
+  const epoch = generation;
+  const socket = new WebSocket(`${WS_ORIGIN}/ws/live?session_id=${encodeURIComponent(sessionId)}`);
+  liveSocket = socket;
+
+  connectionPromise = new Promise((resolve, reject) => {
+    let ready = false;
+    const timeout = setTimeout(() => {
+      reject(new Error("Live connection timed out."));
+      socket.close();
+    }, 20000);
+    const current = () => epoch === generation && liveSocket === socket;
+
+    socket.onmessage = (event) => {
+      if (!current()) return;
+      const message = JSON.parse(event.data);
+      if (message.session_id !== sessionId) return;
+
+      if (message.type === "ready") {
+        ready = true;
+        clearTimeout(timeout);
+        setStatus("Connected", "");
+        resolve();
+      } else if (message.type === "session") {
+        modelLabelEl.textContent = `${message.model} · live sweep`;
+      } else if (message.type === "processing") {
+        setProcessing(Boolean(message.active));
+      } else if (message.type === "transcript") {
+        upsertStreamingTurn(message.speaker, message.text, message.final, message.id);
+      } else if (message.type === "tool") {
+        applyToolEvent(message);
+      } else if (message.type === "inventory_update") {
+        handleInventoryUpdate(message);
+      } else if (message.type === "state") {
+        setState(message.state || {});
+      } else if (message.type === "audio") {
+        playPcm24(message.data);
+      } else if (message.type === "interrupted") {
+        stopPlayback();
+      } else if (message.type === "error") {
+        setProcessing(false);
+        appendSystem(message.message);
+        if (!ready) {
+          reject(new Error(message.message));
+          socket.close();
+        }
+      }
+    };
+
+    socket.onerror = () => {
+      clearTimeout(timeout);
+      reject(new Error("Live WebSocket connection failed."));
+      socket.close();
+    };
+
+    socket.onclose = () => {
+      clearTimeout(timeout);
+      if (!ready) reject(new Error("Live connection ended before it was ready."));
+      if (!current()) return;
+      liveSocket = null;
+      connectionPromise = null;
+      stopLiveVoice(false);
+      stopCamera();
+      stopPlayback();
+      setProcessing(false);
+      setStatus("Disconnected", "warning");
+    };
+  });
+  return connectionPromise;
+}
+
+async function unlockAudio() {
+  if (window.AudioContext) {
+    audioContext = audioContext || new AudioContext();
+    await audioContext.resume();
+  }
+}
+
+async function sendTextTurn(text) {
+  const epoch = generation;
+  try {
+    stopPlayback();
+    await unlockAudio();
+    await connectLive();
+    if (epoch !== generation) return;
+    const id = crypto.randomUUID();
+    liveSocket.send(JSON.stringify({ type: "text", text, id }));
+    upsertStreamingTurn("Policyholder", text, true, id);
+  } catch (error) {
+    if (epoch !== generation) return;
+    textInput.value = text;
+    appendSystem(`${error.message} Try sending again.`);
+  }
+}
+
+async function startLiveVoice() {
+  if (micPending || isRecording) return;
+  const epoch = generation;
+  if (!navigator.mediaDevices?.getUserMedia || !window.AudioContext) {
+    appendSystem("Microphone audio is unavailable in this browser. Use text input below.");
+    return;
+  }
+  try {
+    micPending = true;
+    await unlockAudio();
+    await connectLive();
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    if (epoch !== generation || !liveSocket || liveSocket.readyState !== WebSocket.OPEN) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    audioStream = stream;
+    audioContext = audioContext || new AudioContext();
+    await audioContext.resume();
+    inputSource = audioContext.createMediaStreamSource(audioStream);
+    inputProcessor = audioContext.createScriptProcessor(4096, 1, 1);
+    inputProcessor.onaudioprocess = (event) => {
+      event.outputBuffer.getChannelData(0).fill(0);
+      if (isMuted || !liveSocket || liveSocket.readyState !== WebSocket.OPEN) return;
+      const pcm16 = resampleToPcm16(
+        event.inputBuffer.getChannelData(0),
+        audioContext.sampleRate,
+        16000
+      );
+      liveSocket.send(JSON.stringify({ type: "audio", data: arrayBufferToBase64(pcm16.buffer) }));
+    };
+    inputSource.connect(inputProcessor);
+    inputProcessor.connect(audioContext.destination);
+    isRecording = true;
+    isMuted = false;
+    micButton.classList.add("active");
+    micButton.setAttribute("aria-pressed", "true");
+    micButton.querySelector(".control-label").textContent = "Listening";
+    muteButton.disabled = false;
+    muteButton.classList.remove("muted");
+    muteButton.setAttribute("aria-pressed", "false");
+    muteButton.querySelector(".control-label").textContent = "Mute";
+    setStatus("Listening", "");
+  } catch (error) {
+    appendSystem(`Voice failed: ${error.message}`);
+    stopLiveVoice(false);
+  } finally {
+    micPending = false;
+  }
+}
+
+function stopLiveVoice(closeSocket = true) {
+  isRecording = false;
+  isMuted = false;
+  micButton.classList.remove("active");
+  micButton.setAttribute("aria-pressed", "false");
+  micButton.querySelector(".control-label").textContent = "Talk";
+  muteButton.disabled = true;
+  muteButton.classList.remove("muted");
+  muteButton.setAttribute("aria-pressed", "false");
+  muteButton.querySelector(".control-label").textContent = "Mute";
+  inputProcessor?.disconnect();
+  inputSource?.disconnect();
+  audioStream?.getTracks().forEach((track) => track.stop());
+  inputProcessor = null;
+  inputSource = null;
+  audioStream = null;
+  if (closeSocket) {
+    disconnectLive();
+    setStatus("Paused", "neutral");
+  }
+}
+
+function toggleMute() {
+  if (!isRecording) return;
+  isMuted = !isMuted;
+  muteButton.classList.toggle("muted", isMuted);
+  muteButton.setAttribute("aria-pressed", String(isMuted));
+  muteButton.querySelector(".control-label").textContent = isMuted ? "Unmute" : "Mute";
+  setStatus(isMuted ? "Muted" : "Listening", isMuted ? "warning" : "");
+}
+
+async function startCamera() {
+  if (cameraPending || cameraStream) return;
+  const epoch = generation;
+  if (!navigator.mediaDevices?.getUserMedia) {
+    appendSystem("Camera access is unavailable in this browser.");
+    return;
+  }
+  try {
+    cameraPending = true;
+    await unlockAudio();
+    await connectLive();
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "environment" },
+    });
+    if (epoch !== generation || !liveSocket || liveSocket.readyState !== WebSocket.OPEN) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    cameraStream = stream;
+    stream.getVideoTracks().forEach((track) =>
+      track.addEventListener("ended", stopCamera, { once: true })
+    );
+    liveSocket.send(JSON.stringify({ type: "camera_state", enabled: true }));
+    cameraPreview.srcObject = cameraStream;
+    cameraPlaceholder.hidden = true;
+    cameraTag.hidden = false;
+    cameraButton.classList.add("active");
+    cameraButton.setAttribute("aria-pressed", "true");
+    cameraButton.querySelector(".control-label").textContent = "Stop cam";
+    frameTimer = window.setInterval(sendFrame, FRAME_INTERVAL_MS);
+    if (!isRecording) setStatus("Camera active", "");
+  } catch (error) {
+    appendSystem(`Camera failed: ${error.message}`);
+    stopCamera();
+  } finally {
+    cameraPending = false;
+  }
+}
+
+function stopCamera() {
+  const wasOn = Boolean(cameraStream);
+  if (frameTimer) window.clearInterval(frameTimer);
+  frameTimer = null;
+  cameraStream?.getTracks().forEach((track) => track.stop());
+  cameraStream = null;
+  cameraPreview.srcObject = null;
+  cameraPlaceholder.hidden = false;
+  cameraTag.hidden = true;
+  cameraButton.classList.remove("active");
+  cameraButton.setAttribute("aria-pressed", "false");
+  cameraButton.querySelector(".control-label").textContent = "Camera";
+  if (wasOn && liveSocket?.readyState === WebSocket.OPEN) {
+    liveSocket.send(JSON.stringify({ type: "camera_state", enabled: false }));
+  }
+}
+
+function sendFrame() {
+  if (!cameraStream || !liveSocket || liveSocket.readyState !== WebSocket.OPEN) return;
+  if (!cameraPreview.videoWidth) return;
+  const scale = FRAME_WIDTH / cameraPreview.videoWidth;
+  frameCanvas.width = FRAME_WIDTH;
+  frameCanvas.height = Math.round(cameraPreview.videoHeight * scale);
+  const ctx = frameCanvas.getContext("2d");
+  ctx.drawImage(cameraPreview, 0, 0, frameCanvas.width, frameCanvas.height);
+  const dataUrl = frameCanvas.toDataURL("image/jpeg", 0.65);
+  liveSocket.send(JSON.stringify({ type: "video", data: dataUrl.split(",")[1] }));
+}
+
+function resampleToPcm16(input, inputRate, outputRate) {
+  const ratio = inputRate / outputRate;
+  const outputLength = Math.floor(input.length / ratio);
+  const pcm = new Int16Array(outputLength);
+  for (let i = 0; i < outputLength; i += 1) {
+    const index = i * ratio;
+    const before = Math.floor(index);
+    const after = Math.min(before + 1, input.length - 1);
+    const weight = index - before;
+    const sample = Math.max(
+      -1,
+      Math.min(1, input[before] * (1 - weight) + input[after] * weight)
+    );
+    pcm[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+  }
+  return pcm;
+}
+
+function arrayBufferToBase64(buffer) {
+  let binary = "";
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < bytes.byteLength; i += 1) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+function playPcm24(base64) {
+  audioContext = audioContext || new AudioContext();
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  const pcm = new Int16Array(bytes.buffer);
+  const audioBuffer = audioContext.createBuffer(1, pcm.length, 24000);
+  const channel = audioBuffer.getChannelData(0);
+  for (let i = 0; i < pcm.length; i += 1) channel[i] = pcm[i] / 32768;
+  const source = audioContext.createBufferSource();
+  source.buffer = audioBuffer;
+  source.connect(audioContext.destination);
+  const startAt = Math.max(audioContext.currentTime, nextPlaybackTime);
+  playbackSources.add(source);
+  source.onended = () => playbackSources.delete(source);
+  source.start(startAt);
+  nextPlaybackTime = startAt + audioBuffer.duration;
+}
+
+micButton.addEventListener("click", () => (isRecording ? stopLiveVoice() : startLiveVoice()));
+muteButton.addEventListener("click", toggleMute);
+cameraButton.addEventListener("click", () => (cameraStream ? stopCamera() : startCamera()));
+newSweepButton.addEventListener("click", () => createSession(false));
+downloadPacketBtn.addEventListener("click", () => {
+  if (!sessionId) return;
+  window.location.assign(`${API_ORIGIN}/api/claim-packet/${encodeURIComponent(sessionId)}`);
+});
+window.addEventListener("pagehide", disconnectLive);
+
+textForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const value = textInput.value.trim();
+  if (!value) return;
+  textInput.value = "";
+  sendTextTurn(value);
+});
+
+createSession(true);

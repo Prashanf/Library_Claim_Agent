@@ -1,0 +1,858 @@
+"""FastAPI + WebSocket backend for the Library Contents Claim Agent."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import logging
+import os
+import secrets
+import sys
+import time
+import uuid
+from collections import deque
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+APP_DIR = Path(__file__).resolve().parent
+STATIC_DIR = APP_DIR / "static"
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+
+def _load_dotenv() -> None:
+    env_path = APP_DIR / ".env"
+    if not env_path.exists():
+        return
+    for line in env_path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def _cors_origins() -> list[str]:
+    raw = os.getenv("LIBRARY_CORS_ORIGINS", "")
+    if raw.strip():
+        return [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return ["http://127.0.0.1:4177", "http://localhost:4177"]
+
+
+_load_dotenv()
+
+from agent import MODEL, build_initial_workflow_state  # noqa: E402
+from live_tools import (  # noqa: E402
+    LIVE_MODEL_ID,
+    TOOL_NAMES,
+    build_live_config,
+    camera_mode_instruction,
+    scheduling_for,
+    tool_headline,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+GENAI_CLIENT = None
+
+SESSION_TTL = 30 * 60
+MAX_SESSIONS = 32
+MAX_CAPTURED_FRAMES = 180
+MAX_MESSAGE_BYTES = 800_000
+
+
+class SessionResponse(BaseModel):
+    session_id: str
+    model: str
+    live_model: str
+    has_api_key: bool
+    state: dict[str, Any]
+
+
+@dataclass
+class IntakeSession:
+    session_id: str
+    detected_books: list[dict[str, Any]] = field(default_factory=list)
+    non_book_items: list[dict[str, Any]] = field(default_factory=list)
+    frames: list[bytes] = field(default_factory=list)
+    prices: dict[str, Any] = field(default_factory=dict)
+    room_measurements: dict[str, Any] = field(default_factory=dict)
+    sweep_active: bool = False
+    transcript: list[dict[str, str]] = field(default_factory=list)
+    tool_activity: list[dict[str, Any]] = field(default_factory=list)
+    last_workflow: dict[str, Any] | None = None
+    last_frame: bytes | None = None
+    last_frame_at: float = 0.0
+    last_frame_id: str = ""
+    camera_enabled: bool = False
+    camera_mode_revision: int = 0
+    packet_ready: bool = False
+    live_model: str | None = None
+    owner: str = ""
+    created_at: float = field(default_factory=time.monotonic)
+    updated_at: float = field(default_factory=time.monotonic)
+    revision: int = 0
+    deleted: bool = False
+    workflow_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    live_socket: Any = None
+    tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+
+
+sessions: dict[str, IntakeSession] = {}
+
+
+def _has_api_key() -> bool:
+    return bool(os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"))
+
+
+def _client():
+    global GENAI_CLIENT
+    if not _has_api_key():
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Missing GOOGLE_API_KEY. Add it to "
+                f"{APP_DIR / '.env'} and restart the server."
+            ),
+        )
+    if os.getenv("GEMINI_API_KEY") and not os.getenv("GOOGLE_API_KEY"):
+        os.environ["GOOGLE_API_KEY"] = os.environ["GEMINI_API_KEY"]
+    try:
+        from google import genai
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Missing google-genai package. Run pip install -r requirements.txt.",
+        ) from exc
+    if GENAI_CLIENT is None:
+        GENAI_CLIENT = genai.Client()
+    return GENAI_CLIENT
+
+
+def _total_inventory_value(session: IntakeSession) -> float:
+    total = 0.0
+    for book in session.detected_books:
+        val = book.get("replacement_value")
+        if val is not None:
+            total += float(val)
+    for item in session.non_book_items:
+        val = item.get("estimated_value")
+        if val is not None:
+            total += float(val)
+    return round(total, 2)
+
+
+def _inventory_payload(session: IntakeSession) -> dict[str, Any]:
+    return {
+        "type": "inventory_update",
+        "book_count": len(session.detected_books),
+        "non_book_count": len(session.non_book_items),
+        "priced_count": sum(
+            1 for book in session.detected_books if book.get("replacement_value") is not None
+        ),
+        "frame_count": len(session.frames),
+        "total_value": _total_inventory_value(session),
+        "books": session.detected_books,
+        "non_book_items": session.non_book_items,
+        "room_measurements": session.room_measurements,
+        "sweep_active": session.sweep_active,
+        "packet_ready": session.packet_ready,
+    }
+
+
+def _ui_state(session: IntakeSession) -> dict[str, Any]:
+    workflow = session.last_workflow or build_initial_workflow_state(
+        session_id=session.session_id,
+        detected_books=session.detected_books,
+        non_book_items=session.non_book_items,
+        room_measurements=session.room_measurements,
+        started_at_monotonic=session.created_at,
+    )
+    return {
+        "session_id": session.session_id,
+        "revision": session.revision,
+        "model": MODEL,
+        "live_model": session.live_model or LIVE_MODEL_ID,
+        "sweep_active": session.sweep_active,
+        "camera_enabled": session.camera_enabled,
+        "book_count": len(session.detected_books),
+        "non_book_count": len(session.non_book_items),
+        "frame_count": len(session.frames),
+        "total_value": _total_inventory_value(session),
+        "books": session.detected_books,
+        "non_book_items": session.non_book_items,
+        "room_measurements": session.room_measurements,
+        "packet_ready": session.packet_ready,
+        "transcript": session.transcript,
+        "tool_activity": session.tool_activity[-12:],
+        "claim_packet": workflow.get("claim_packet"),
+    }
+
+
+def append_turn(
+    session: IntakeSession, speaker: str, text: str, turn_id: str | None = None
+) -> str:
+    text = text.strip()[:8000]
+    turn_id = turn_id or uuid.uuid4().hex
+    if any(t.get("id") == turn_id for t in session.transcript):
+        return turn_id
+    if len(session.transcript) >= 300:
+        raise ValueError("Session conversation limit reached. Download the packet and start a new sweep.")
+    session.transcript.append({"id": turn_id, "speaker": speaker, "text": text})
+    if speaker == "Policyholder":
+        session.revision += 1
+    session.updated_at = time.monotonic()
+    return turn_id
+
+
+def set_camera_mode(session: IntakeSession, enabled: bool) -> bool:
+    changed = session.camera_enabled != enabled
+    if changed:
+        session.camera_enabled = enabled
+        session.sweep_active = enabled
+        session.camera_mode_revision += 1
+    if not enabled:
+        session.last_frame = None
+        session.last_frame_id = ""
+        session.last_frame_at = 0.0
+    return changed
+
+
+async def discard_session(session: IntakeSession) -> None:
+    session.deleted = True
+    sessions.pop(session.session_id, None)
+    if session.live_socket:
+        with contextlib.suppress(Exception):
+            await session.live_socket.close(code=1000)
+    for task in list(session.tasks):
+        task.cancel()
+    if session.tasks:
+        await asyncio.gather(*list(session.tasks), return_exceptions=True)
+    session.frames.clear()
+    session.last_frame = None
+
+
+async def cleanup_sessions() -> None:
+    for session in list(sessions.values()):
+        if time.monotonic() - session.updated_at > SESSION_TTL:
+            await discard_session(session)
+
+
+def owned_session(session_id: str, owner: str | None) -> IntakeSession:
+    session = sessions.get(session_id)
+    if (
+        not session
+        or session.deleted
+        or not owner
+        or not secrets.compare_digest(session.owner, owner)
+    ):
+        raise HTTPException(404, "Session not found or expired. Start a new sweep.")
+    if time.monotonic() - session.updated_at > SESSION_TTL:
+        raise HTTPException(410, "Session expired. Start a new sweep.")
+    session.updated_at = time.monotonic()
+    return session
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    async def sweep():
+        while True:
+            await asyncio.sleep(60)
+            await cleanup_sessions()
+
+    cleanup_task = asyncio.create_task(sweep())
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        await asyncio.gather(cleanup_task, return_exceptions=True)
+        for session in list(sessions.values()):
+            await discard_session(session)
+
+
+app = FastAPI(title="Library Contents Claim Agent API", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins(),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def allowed_origin(origin: str | None, host: str, scheme: str = "http") -> bool:
+    if not origin:
+        return False
+    return origin in set(_cors_origins()) | {f"{scheme}://{host}"}
+
+
+@app.middleware("http")
+async def request_guard(request: Request, call_next):
+    origin = request.headers.get("origin")
+    host = request.headers.get("host", "")
+    if origin and not allowed_origin(origin, host, request.url.scheme):
+        return Response("Origin not allowed", status_code=403)
+    try:
+        length = int(request.headers.get("content-length", 0) or 0)
+    except ValueError:
+        return Response("Invalid Content-Length", status_code=400)
+    if request.url.path.startswith("/api") and length > 16000:
+        return Response("Request too large", status_code=413)
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "model": MODEL,
+        "live_model": LIVE_MODEL_ID,
+        "has_api_key": _has_api_key(),
+        "tools": TOOL_NAMES,
+    }
+
+
+@app.post("/api/sessions", response_model=SessionResponse)
+async def create_session(request: Request, response: Response) -> SessionResponse:
+    await cleanup_sessions()
+    owner = request.cookies.get("library_owner") or secrets.token_urlsafe(32)
+    if len(sessions) >= MAX_SESSIONS or sum(s.owner == owner for s in sessions.values()) >= 4:
+        raise HTTPException(429, "Too many active sessions. Reset an existing session first.")
+    session = IntakeSession(session_id=uuid.uuid4().hex, owner=owner)
+    append_turn(
+        session,
+        "Agent",
+        "Hi! I'll help inventory and value your library. Tap Talk and Camera to begin panning across your bookshelves.",
+    )
+    sessions[session.session_id] = session
+    session.last_workflow = build_initial_workflow_state(
+        session_id=session.session_id,
+        started_at_monotonic=session.created_at,
+    )
+    response.set_cookie(
+        "library_owner",
+        owner,
+        httponly=True,
+        samesite="lax",
+        max_age=SESSION_TTL,
+        secure=request.url.scheme == "https",
+    )
+    return SessionResponse(
+        session_id=session.session_id,
+        model=MODEL,
+        live_model=LIVE_MODEL_ID,
+        has_api_key=_has_api_key(),
+        state=_ui_state(session),
+    )
+
+
+@app.get("/api/sessions/{session_id}")
+def get_session(session_id: str, request: Request) -> dict[str, Any]:
+    session = owned_session(session_id, request.cookies.get("library_owner"))
+    return {
+        "session_id": session.session_id,
+        "state": _ui_state(session),
+        "has_api_key": _has_api_key(),
+    }
+
+
+@app.delete("/api/sessions/{session_id}")
+async def delete_session(session_id: str, request: Request) -> dict[str, bool]:
+    session = owned_session(session_id, request.cookies.get("library_owner"))
+    await discard_session(session)
+    return {"deleted": True}
+
+
+def _stub_claim_packet_response(session: IntakeSession) -> Response:
+    workflow = build_initial_workflow_state(
+        session_id=session.session_id,
+        detected_books=session.detected_books,
+        non_book_items=session.non_book_items,
+        room_measurements=session.room_measurements,
+        started_at_monotonic=session.created_at,
+    )
+    packet = workflow["claim_packet"]
+    packet["stub"] = True
+    return Response(
+        content=json.dumps(packet, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="claim_packet.json"'},
+    )
+
+
+@app.get("/api/sessions/{session_id}/packet")
+def download_session_packet(session_id: str, request: Request) -> Response:
+    session = owned_session(session_id, request.cookies.get("library_owner"))
+    return _stub_claim_packet_response(session)
+
+
+@app.get("/api/claim-packet/{session_id}")
+def download_claim_packet(session_id: str, request: Request) -> Response:
+    session = owned_session(session_id, request.cookies.get("library_owner"))
+    return _stub_claim_packet_response(session)
+
+
+@app.websocket("/ws/live")
+async def live_voice(websocket: WebSocket) -> None:
+    host = websocket.headers.get("host", "")
+    origin = websocket.headers.get("origin")
+    scheme = "https" if websocket.url.scheme == "wss" else "http"
+    if origin and not allowed_origin(origin, host, scheme):
+        await websocket.close(code=1008)
+        return
+    try:
+        session = owned_session(
+            websocket.query_params.get("session_id", ""),
+            websocket.cookies.get("library_owner"),
+        )
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
+    if session.live_socket is not None:
+        await websocket.close(code=1008)
+        return
+
+    session.live_socket = websocket
+    session.live_model = LIVE_MODEL_ID
+    await websocket.accept()
+
+    from google.genai import types
+
+    send_lock = asyncio.Lock()
+    tasks: set[asyncio.Task[Any]] = set()
+    tool_tasks: dict[str, asyncio.Task[Any]] = {}
+    pending = {
+        "Policyholder": {"id": uuid.uuid4().hex, "text": ""},
+        "Agent": {"id": uuid.uuid4().hex, "text": ""},
+    }
+
+    async def send(payload: dict[str, Any]) -> None:
+        if session.deleted:
+            return
+        async with send_lock:
+            await websocket.send_json({**payload, "session_id": session.session_id})
+
+    def track(task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        tasks.add(task)
+        session.tasks.add(task)
+
+        def finished(done: asyncio.Task[Any]) -> None:
+            tasks.discard(done)
+            session.tasks.discard(done)
+            if not done.cancelled():
+                error = done.exception()
+                if error:
+                    logger.error("Background task failed: %s", type(error).__name__)
+
+        task.add_done_callback(finished)
+        return task
+
+    async def finalize(speaker: str) -> None:
+        turn = pending[speaker]
+        if not turn["text"].strip():
+            return
+        append_turn(session, speaker, turn["text"], turn["id"])
+        await send(
+            {
+                "type": "transcript",
+                "speaker": speaker,
+                "text": turn["text"],
+                "id": turn["id"],
+                "final": True,
+            }
+        )
+        pending[speaker] = {"id": uuid.uuid4().hex, "text": ""}
+
+    async def publish_tool(entry: dict[str, Any]) -> None:
+        session.tool_activity = [
+            item for item in session.tool_activity if item["id"] != entry["id"]
+        ] + [dict(entry)]
+        session.tool_activity = session.tool_activity[-30:]
+        await send({"type": "tool", **entry})
+
+    async def execute_tool(fc: Any, live_session: Any) -> None:
+        started = time.monotonic()
+        name = str(fc.name or "")
+        args = dict(fc.args or {})
+        call_id = str(fc.id or uuid.uuid4().hex)
+        entry: dict[str, Any] = {
+            "id": call_id,
+            "name": name,
+            "args": args,
+            "phase": "running",
+            "headline": tool_headline(name, args, None),
+            "model": LIVE_MODEL_ID,
+        }
+        await publish_tool(entry)
+        urgent = False
+        try:
+            if name == "detect_books_in_frame":
+                logger.info("spine detection not implemented")
+                result: dict[str, Any] = {
+                    "books_found": 0,
+                    "message": "Pipeline not ready",
+                }
+            elif name == "price_library":
+                logger.info("pricing not implemented")
+                result = {"status": "not_ready"}
+            elif name == "measure_room":
+                logger.info("measurement not implemented")
+                result = {"status": "not_ready"}
+            elif name == "log_non_book_item":
+                category = str(args.get("category") or "other").strip()
+                description = str(args.get("description") or "").strip()
+                raw_val = args.get("estimated_value")
+                estimated_value = float(raw_val) if raw_val is not None else None
+                item = {
+                    "category": category,
+                    "description": description or "Unspecified item",
+                    "estimated_value": estimated_value,
+                    "source": "verbal",
+                }
+                session.non_book_items.append(item)
+                session.revision += 1
+                await send(_inventory_payload(session))
+                result = {
+                    "logged": True,
+                    "item": item,
+                    "non_book_count": len(session.non_book_items),
+                }
+            elif name == "generate_claim_packet":
+                logger.info("packet generation not implemented")
+                result = {"status": "not_ready"}
+            else:
+                result = {"error": f"Unknown tool: {name}"}
+        except asyncio.CancelledError:
+            entry.update(phase="cancelled", headline="Cancelled")
+            with contextlib.suppress(Exception):
+                await publish_tool(entry)
+            raise
+        except Exception:
+            logger.exception("Tool %s failed", name)
+            result = {"error": f"{name} failed. Continue the conversation and retry if needed."}
+
+        scheduling = scheduling_for(urgent=urgent)
+        entry.update(
+            phase="error" if "error" in result else "done",
+            headline=result.get("error") or tool_headline(name, args, result),
+            duration_ms=int((time.monotonic() - started) * 1000),
+            result=result,
+            scheduling=scheduling.value if scheduling else None,
+        )
+        await publish_tool(entry)
+        await send(_inventory_payload(session))
+        await send({"type": "state", "state": _ui_state(session)})
+        await live_session.send_tool_response(
+            function_responses=[
+                types.FunctionResponse(
+                    id=call_id,
+                    name=name,
+                    response=result,
+                    scheduling=scheduling,
+                )
+            ]
+        )
+
+    async def launch_tool(fc: Any, live_session: Any) -> None:
+        if str(fc.id) in tool_tasks:
+            return
+        if len(tool_tasks) >= 4:
+            await live_session.send_tool_response(
+                function_responses=[
+                    types.FunctionResponse(
+                        id=fc.id,
+                        name=fc.name,
+                        response={"error": "Background pipeline is busy. Wait for current tools to finish."},
+                    )
+                ]
+            )
+            return
+        task = track(asyncio.create_task(execute_tool(fc, live_session)))
+        tool_tasks[str(fc.id)] = task
+        task.add_done_callback(lambda _done, key=str(fc.id): tool_tasks.pop(key, None))
+
+    try:
+        if not _has_api_key():
+            await send({"type": "error", "message": "A Google API key is required in .env."})
+            return
+
+        history = [
+            types.Content(
+                role="user" if turn["speaker"] == "Policyholder" else "model",
+                parts=[types.Part(text=turn["text"])],
+            )
+            for turn in session.transcript
+            if turn["speaker"] in {"Policyholder", "Agent"}
+        ]
+        config = build_live_config(
+            camera_enabled=session.camera_enabled,
+            seed_history=bool(history),
+        )
+        async with _client().aio.live.connect(model=LIVE_MODEL_ID, config=config) as live_session:
+            if history:
+                await live_session.send_client_content(turns=history, turn_complete=True)
+            await send(
+                {
+                    "type": "session",
+                    "model": LIVE_MODEL_ID,
+                    "tools": TOOL_NAMES,
+                }
+            )
+            await send({"type": "state", "state": _ui_state(session)})
+            await send(_inventory_payload(session))
+            await send({"type": "ready"})
+
+            async def client_to_gemini() -> None:
+                windows = {
+                    "text": deque(),
+                    "audio": deque(),
+                    "video": deque(),
+                    "camera_state": deque(),
+                }
+                while True:
+                    raw = await websocket.receive_text()
+                    if len(raw) > MAX_MESSAGE_BYTES:
+                        await send({"type": "error", "message": "Input exceeded size limit."})
+                        continue
+                    try:
+                        message = json.loads(raw)
+                        if not isinstance(message, dict):
+                            raise ValueError("Expected a JSON object")
+                        kind = message.get("type")
+                        if kind == "close":
+                            await finalize("Policyholder")
+                            await finalize("Agent")
+                            return
+                        if kind not in windows:
+                            raise ValueError("Unknown input type")
+                        now = time.monotonic()
+                        window = windows[kind]
+                        period, limit = (
+                            (60, 20)
+                            if kind == "text"
+                            else (1, 100 if kind == "audio" else 5)
+                        )
+                        while window and now - window[0] >= period:
+                            window.popleft()
+                        if len(window) >= limit:
+                            raise ValueError("Input rate limit reached; pause briefly and retry")
+                        window.append(now)
+                        session.updated_at = now
+
+                        if kind == "camera_state":
+                            enabled = message.get("enabled")
+                            if not isinstance(enabled, bool):
+                                raise ValueError("Camera state must be true or false")
+                            if set_camera_mode(session, enabled):
+                                await send(_inventory_payload(session))
+                                await live_session.send_client_content(
+                                    turns=types.Content(
+                                        role="user",
+                                        parts=[types.Part(text=camera_mode_instruction(enabled))],
+                                    ),
+                                    turn_complete=False,
+                                )
+                        elif kind == "text":
+                            text = message.get("text", "")
+                            if not isinstance(text, str) or not text.strip() or len(text) > 8000:
+                                raise ValueError("Text must contain 1–8000 characters")
+                            turn_id = message.get("id") or uuid.uuid4().hex
+                            if not isinstance(turn_id, str) or len(turn_id) > 100:
+                                raise ValueError("Invalid turn identifier")
+                            if any(t.get("id") == turn_id for t in session.transcript):
+                                continue
+                            append_turn(session, "Policyholder", text, turn_id)
+                            await send(
+                                {
+                                    "type": "transcript",
+                                    "speaker": "Policyholder",
+                                    "text": text,
+                                    "id": turn_id,
+                                    "final": True,
+                                }
+                            )
+                            await live_session.send_client_content(
+                                turns=types.Content(
+                                    role="user", parts=[types.Part(text=text)]
+                                ),
+                                turn_complete=True,
+                            )
+                        else:
+                            encoded = message.get("data")
+                            if not isinstance(encoded, str):
+                                raise ValueError("Missing media data")
+                            data = base64.b64decode(encoded, validate=True)
+                            if not data or len(data) > (512_000 if kind == "video" else 128_000):
+                                raise ValueError("Invalid media size")
+                            if kind == "video":
+                                if not data.startswith(b"\xff\xd8\xff"):
+                                    raise ValueError("Camera frames must be JPEG images")
+                                if set_camera_mode(session, True):
+                                    await send(_inventory_payload(session))
+                                    await live_session.send_client_content(
+                                        turns=types.Content(
+                                            role="user",
+                                            parts=[types.Part(text=camera_mode_instruction(True))],
+                                        ),
+                                        turn_complete=False,
+                                    )
+                                session.last_frame = data
+                                session.last_frame_at = now
+                                session.last_frame_id = uuid.uuid4().hex
+                                if len(session.frames) >= MAX_CAPTURED_FRAMES:
+                                    session.frames.pop(0)
+                                session.frames.append(data)
+                                await live_session.send_realtime_input(
+                                    video=types.Blob(data=data, mime_type="image/jpeg")
+                                )
+                            else:
+                                if len(data) % 2:
+                                    raise ValueError("Audio must be PCM16")
+                                await live_session.send_realtime_input(
+                                    audio=types.Blob(
+                                        data=data, mime_type="audio/pcm;rate=16000"
+                                    )
+                                )
+                    except (ValueError, TypeError) as exc:
+                        await send({"type": "error", "message": str(exc)})
+
+            async def gemini_to_client() -> None:
+                while True:
+                    async for response in live_session.receive():
+                        if response.tool_call and response.tool_call.function_calls:
+                            await finalize("Policyholder")
+                            for fc in response.tool_call.function_calls:
+                                await launch_tool(fc, live_session)
+                        if response.tool_call_cancellation:
+                            for call_id in response.tool_call_cancellation.ids or []:
+                                task = tool_tasks.get(str(call_id))
+                                if task:
+                                    task.cancel()
+                        content = response.server_content
+                        if not content:
+                            continue
+                        if content.interrupted:
+                            await send({"type": "interrupted"})
+                            await finalize("Agent")
+                        for speaker, chunk in (
+                            ("Policyholder", content.input_transcription),
+                            ("Agent", content.output_transcription),
+                        ):
+                            if speaker == "Agent" and content.interrupted:
+                                continue
+                            if chunk and chunk.text:
+                                if speaker == "Agent":
+                                    await finalize("Policyholder")
+                                if (
+                                    chunk.text != pending[speaker]["text"]
+                                    or speaker == "Policyholder"
+                                ):
+                                    pending[speaker]["text"] += chunk.text
+                                await send(
+                                    {
+                                        "type": "transcript",
+                                        "speaker": speaker,
+                                        **pending[speaker],
+                                        "final": False,
+                                    }
+                                )
+                            if chunk and getattr(chunk, "finished", False):
+                                await finalize(speaker)
+                        if content.model_turn and not content.interrupted:
+                            for part in content.model_turn.parts or []:
+                                if part.inline_data and isinstance(part.inline_data.data, bytes):
+                                    mime = part.inline_data.mime_type or ""
+                                    if mime.startswith("audio/pcm"):
+                                        await finalize("Policyholder")
+                                        await send(
+                                            {
+                                                "type": "audio",
+                                                "data": base64.b64encode(
+                                                    part.inline_data.data
+                                                ).decode("ascii"),
+                                                "mime_type": mime,
+                                            }
+                                        )
+                        if getattr(content, "turn_complete", False):
+                            await finalize("Policyholder")
+                            await finalize("Agent")
+                            await send({"type": "turn_complete"})
+
+            pair = [
+                track(asyncio.create_task(client_to_gemini())),
+                track(asyncio.create_task(gemini_to_client())),
+            ]
+            done, _ = await asyncio.wait(
+                pair, timeout=20 * 60, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                await send(
+                    {
+                        "type": "error",
+                        "message": "The live connection reached 20 minutes. Reconnect to continue.",
+                    }
+                )
+            for task in done:
+                task.result()
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        logger.exception("Gemini Live session failed")
+        with contextlib.suppress(Exception):
+            await send(
+                {
+                    "type": "error",
+                    "message": "Live connection ended. Reconnect to continue your sweep.",
+                }
+            )
+    finally:
+        for task in list(tasks):
+            task.cancel()
+        await asyncio.gather(*list(tasks), return_exceptions=True)
+        for item in session.tool_activity:
+            if item["phase"] == "running":
+                item.update(phase="cancelled", headline="Connection ended")
+        session.live_socket = None
+        set_camera_mode(session, False)
+        session.updated_at = time.monotonic()
+        with contextlib.suppress(Exception):
+            await websocket.close()
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/index.html")
+def index_alias() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/app.js")
+def javascript() -> FileResponse:
+    return FileResponse(STATIC_DIR / "app.js", media_type="text/javascript")
+
+
+@app.get("/styles.css")
+def styles() -> FileResponse:
+    return FileResponse(STATIC_DIR / "styles.css", media_type="text/css")
+
+
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
