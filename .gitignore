@@ -1,9 +1,53 @@
+# Environment and secrets
 .env
+*.env
+.env.*
+!.env.example
+
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
-.DS_Store
+*.so
+*.egg-info/
+dist/
+build/
+*.egg
 .venv/
 venv/
-*.log
+env/
+
+# Sweep data (may contain personal/location info)
+saved_frames/
+frames/
+*.jpg
+*.jpeg
+*.png
+!static/**/*.png
+!static/**/*.jpg
+
+# Output files (contain real data)
 claim_packet.json
+claim_packet_*.json
+report.html
+ground_truth.json
+!ground_truth_template.json
+
+# Private authorship records
+AUTHORSHIP_MANIFEST.txt
+library-claim-agent-proof-*.zip
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Node (if any)
+node_modules/
+
+# Logs
+*.log

@@ -1,6 +1,16 @@
+# Copyright (c) 2026 Prashant Sharma. All rights reserved.
+# Licensed under Evaluation License — see LICENSE file.
+# This code may not be used, copied, or incorporated into any product
+# without written permission from the author.
+
 """Claim packet validation, assembly, and natural-language voice summary generation."""
 
 from __future__ import annotations
+
+# TODO: Replace [AUTHOR_EMAIL] before submission
+__author__ = "Prashant Sharma"
+__author_email__ = "[AUTHOR_EMAIL]"
+__submission__ = "cozmo-ai-library-claim-agent-dec-2026"
 
 import logging
 import os

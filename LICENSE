@@ -1,0 +1,37 @@
+EVALUATION LICENSE
+
+# TODO: Replace [AUTHOR_EMAIL] before submission
+Copyright (c) 2026 Prashant Sharma. All rights reserved.
+
+This software is provided solely for the purpose of evaluating the
+author's candidacy for employment at Cozmo AI (hellocozmo.ai).
+
+PERMITTED:
+  - Clone, read, and execute this code for evaluation purposes
+  - Discuss the code and architecture during the review process
+
+NOT PERMITTED:
+  - Use any part of this code, its architecture, or its design
+    patterns in any product, service, or internal tool
+  - Incorporate this code into any codebase, commercial or otherwise
+  - Create derivative works based on this code
+  - Share, redistribute, or sublicense this code to any person or
+    entity outside the immediate evaluation team
+  - Retain any copy of this code beyond 30 days after the conclusion
+    of the evaluation process, unless the author is offered and
+    accepts employment
+
+INTELLECTUAL PROPERTY:
+  All intellectual property rights in this code, including but not
+  limited to the architecture, algorithms, pipeline design, prompt
+  engineering, and system design, remain exclusively with the author.
+
+  Submission of this code as part of a job application does not
+  constitute a transfer or license of any intellectual property
+  rights beyond the limited evaluation permissions stated above.
+
+DISCLAIMER:
+  This code is provided "AS IS" without warranty of any kind,
+  express or implied.
+
+For permissions beyond this license, contact: [AUTHOR_EMAIL]

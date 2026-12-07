@@ -1,3 +1,10 @@
+> **⚠️ Evaluation License:** This repository is shared under an evaluation-only
+> license. See [LICENSE](./LICENSE) for terms. No commercial use, redistribution,
+> or derivative work rights are granted. All intellectual property remains with
+> the author.
+
+---
+
 # Library Contents Claim Agent
 
 A live voice-and-vision insurance claim assistant that guides a policyholder through a single camera sweep of their home library to catalog books, estimate physical spine and room dimensions, retrieve verifiable replacement prices, log non-book shelf items, and export a validated `claim_packet.json`.
@@ -159,4 +166,4 @@ Use [`ground_truth_template.json`](ground_truth_template.json) to record manual 
 
 ## License
 
-MIT
+Evaluation-only license — see [LICENSE](./LICENSE). All intellectual property rights remain exclusively with the author.

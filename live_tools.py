@@ -1,3 +1,8 @@
+# Copyright (c) 2026 Prashant Sharma. All rights reserved.
+# Licensed under Evaluation License — see LICENSE file.
+# This code may not be used, copied, or incorporated into any product
+# without written permission from the author.
+
 """Gemini 3.8 Live configuration and non-blocking tool contracts for Library Contents Claim Agent."""
 
 from __future__ import annotations

@@ -1,3 +1,8 @@
+// Copyright (c) 2026 Prashant Sharma. All rights reserved.
+// Licensed under Evaluation License — see LICENSE file.
+// This code may not be used, copied, or incorporated into any product
+// without written permission from the author.
+
 const transcriptEl = document.querySelector("#transcript");
 const booksListEl = document.querySelector("#booksList");
 const nonBookListEl = document.querySelector("#nonBookList");
