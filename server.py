@@ -75,6 +75,7 @@ from measurement import (  # noqa: E402
 from ocr_pipeline import identify_book, identify_books_batch  # noqa: E402
 from pricing import price_book, price_library  # noqa: E402
 from spine_detection import detect_spines  # noqa: E402
+from sweep_manager import SweepManager, SweepPhase, SweepStats  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -141,6 +142,7 @@ class IntakeSession:
     sweep_active: bool = False
     book_tracker: BookTracker = field(default_factory=BookTracker)
     frame_sampler: FrameSampler = field(default_factory=FrameSampler)
+    sweep_manager: SweepManager | None = None
     frame_process_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     transcript: list[dict[str, str]] = field(default_factory=list)
     tool_activity: list[dict[str, Any]] = field(default_factory=list)
@@ -234,8 +236,52 @@ def _total_inventory_value(session: IntakeSession) -> float:
 
 
 def _sync_session_inventory(session: IntakeSession) -> None:
+    if session.sweep_manager is not None:
+        sm = session.sweep_manager
+        if sm.calibration is not None:
+            session.calibration = sm.calibration
+        if sm.room_measurements:
+            session.room_measurements = sm.room_measurements
+        if sm.pricing_result:
+            session.prices = sm.pricing_result
+        session.frames = sm.sweep_frames or session.frame_sampler.stored_frames
+    else:
+        session.frames = session.frame_sampler.stored_frames
     session.detected_books = session.book_tracker.to_session_dicts()
-    session.frames = session.frame_sampler.stored_frames
+
+
+def _ensure_sweep_manager(
+    session: IntakeSession,
+    *,
+    websocket: Any = None,
+    send_fn: Any = None,
+) -> SweepManager:
+    if session.sweep_manager is None:
+        def _sync_cb() -> None:
+            _sync_session_inventory(session)
+            session.revision += 1
+
+        session.sweep_manager = SweepManager(
+            book_tracker=session.book_tracker,
+            websocket=websocket,
+            send_fn=send_fn,
+            on_state_sync=_sync_cb,
+            flash_model_fn=lambda: session.flash_model,
+            client_fn=lambda: _client(session) if _has_api_key(session) else None,
+            shelf_brand_fn=lambda: session.shelf_brand,
+            max_stored_frames=MAX_CAPTURED_FRAMES,
+        )
+        if session.calibration is not None:
+            session.sweep_manager.calibration = session.calibration
+    else:
+        session.sweep_manager.attach_transport(websocket=websocket, send_fn=send_fn)
+    return session.sweep_manager
+
+
+def _sweep_stats_payload(session: IntakeSession) -> dict[str, Any]:
+    if session.sweep_manager is not None:
+        return session.sweep_manager.stats.to_dict()
+    return SweepStats().to_dict()
 
 
 def _apply_calibration_to_books(session: IntakeSession) -> tuple[int, float | None]:
@@ -344,6 +390,7 @@ def _inventory_payload(session: IntakeSession) -> dict[str, Any]:
         "room_measurements": session.room_measurements,
         "calibration": _calibration_payload(session),
         "sweep_active": session.sweep_active,
+        "sweep_stats": _sweep_stats_payload(session),
         "packet_ready": session.packet_ready,
         "data": {
             "books": books_summary,
@@ -633,6 +680,7 @@ def _ui_state(session: IntakeSession) -> dict[str, Any]:
         "non_book_items": session.non_book_items,
         "room_measurements": session.room_measurements,
         "calibration": _calibration_payload(session),
+        "sweep_stats": _sweep_stats_payload(session),
         "packet_ready": session.packet_ready,
         "transcript": session.transcript,
         "tool_activity": session.tool_activity[-12:],
@@ -673,6 +721,9 @@ def set_camera_mode(session: IntakeSession, enabled: bool) -> bool:
 async def discard_session(session: IntakeSession) -> None:
     session.deleted = True
     sessions.pop(session.session_id, None)
+    if session.sweep_manager is not None:
+        with contextlib.suppress(Exception):
+            await session.sweep_manager.cancel()
     if session.live_socket:
         with contextlib.suppress(Exception):
             await session.live_socket.close(code=1000)
@@ -1025,6 +1076,37 @@ def download_claim_packet(session_id: str, request: Request) -> Response:
     return _stub_claim_packet_response(session)
 
 
+async def _start_sweep_session(
+    session: IntakeSession,
+    *,
+    websocket: Any = None,
+    send_fn: Any = None,
+) -> dict[str, Any]:
+    """Start live sweep sampling and stats tracking on a session."""
+    sm = _ensure_sweep_manager(session, websocket=websocket, send_fn=send_fn)
+    session.sweep_active = True
+    session.frame_sampler.start()
+    stats = await sm.start_sweep()
+    session.revision += 1
+    return stats
+
+
+async def _stop_sweep_session(
+    session: IntakeSession,
+    *,
+    websocket: Any = None,
+    send_fn: Any = None,
+) -> dict[str, Any]:
+    """Stop sweep capture, drain frame jobs, and run post-sweep measurement and pricing."""
+    sm = _ensure_sweep_manager(session, websocket=websocket, send_fn=send_fn)
+    session.frame_sampler.stop()
+    stats = await sm.stop_sweep()
+    _sync_session_inventory(session)
+    session.sweep_active = False
+    session.revision += 1
+    return stats
+
+
 @app.websocket("/ws/live")
 async def live_voice(websocket: WebSocket) -> None:
     host = websocket.headers.get("host", "")
@@ -1041,6 +1123,49 @@ async def live_voice(websocket: WebSocket) -> None:
     except HTTPException:
         await websocket.close(code=1008)
         return
+    await _serve_live_websocket(websocket, session, ephemeral=False)
+
+
+@app.websocket("/ws")
+async def live_ws_alias(websocket: WebSocket) -> None:
+    """Convenience WebSocket alias supporting direct `/ws` connections or `?session_id=`."""
+    host = websocket.headers.get("host", "")
+    origin = websocket.headers.get("origin")
+    scheme = "https" if websocket.url.scheme == "wss" else "http"
+    if origin and not allowed_origin(origin, host, scheme):
+        await websocket.close(code=1008)
+        return
+
+    sid = websocket.query_params.get("session_id", "")
+    owner = websocket.cookies.get("library_owner")
+    ephemeral = False
+    if sid:
+        try:
+            session = owned_session(sid, owner)
+        except HTTPException:
+            await websocket.close(code=1008)
+            return
+    else:
+        session = IntakeSession(session_id=uuid.uuid4().hex, owner=owner or uuid.uuid4().hex)
+        sessions[session.session_id] = session
+        session.last_workflow = build_initial_workflow_state(
+            session_id=session.session_id,
+            detected_books=[],
+            non_book_items=[],
+            room_measurements={},
+            started_at_monotonic=session.created_at,
+        )
+        ephemeral = True
+
+    await _serve_live_websocket(websocket, session, ephemeral=ephemeral)
+
+
+async def _serve_live_websocket(
+    websocket: WebSocket,
+    session: IntakeSession,
+    *,
+    ephemeral: bool = False,
+) -> None:
     if session.live_socket is not None:
         await websocket.close(code=1008)
         return
@@ -1065,6 +1190,8 @@ async def live_voice(websocket: WebSocket) -> None:
             return
         async with send_lock:
             await websocket.send_json({**payload, "session_id": session.session_id})
+
+    sweep_manager = _ensure_sweep_manager(session, websocket=websocket, send_fn=send)
 
     def track(task: asyncio.Task[Any]) -> asyncio.Task[Any]:
         tasks.add(task)
@@ -1121,7 +1248,19 @@ async def live_voice(websocket: WebSocket) -> None:
         urgent = False
         try:
             if name == "detect_books_in_frame":
-                result: dict[str, Any] = await _detect_books_in_frame(session)
+                if not sweep_manager.is_sweeping:
+                    await _start_sweep_session(session, websocket=websocket, send_fn=send)
+                if sweep_manager.stats.frames_processed > 0 and session.book_tracker.get_count() > 0:
+                    inventory = session.book_tracker.get_inventory()
+                    result = {
+                        "books_detected_so_far": sweep_manager.stats.books_detected,
+                        "unique_books": len(inventory),
+                        "total_unique_books": len(inventory),
+                        "latest_books": [b.title for b in inventory[-5:]],
+                        "summary": session.book_tracker.get_summary(),
+                    }
+                else:
+                    result = await _detect_books_in_frame(session)
             elif name == "calibrate_scale":
                 result = await _calibrate_scale(
                     session,
@@ -1129,6 +1268,9 @@ async def live_voice(websocket: WebSocket) -> None:
                     shelf_brand=args.get("shelf_brand"),
                 )
                 if result.get("success") and session.calibration is not None:
+                    sweep_manager.calibration = session.calibration
+                    sweep_manager.stats.calibration_method = session.calibration.method
+                    sweep_manager.stats.calibration_confidence = session.calibration.confidence
                     await send(
                         {
                             "type": "measurement_update",
@@ -1141,6 +1283,11 @@ async def live_voice(websocket: WebSocket) -> None:
                     )
             elif name == "price_library":
                 result = await _price_library(session)
+                sweep_manager.pricing_result = result
+                sweep_manager.stats.books_priced = int(result.get("books_priced", 0))
+                sweep_manager.stats.books_api_priced = int(result.get("books_api_priced", 0))
+                sweep_manager.stats.books_estimated = int(result.get("books_estimated", 0))
+                sweep_manager.stats.total_value = float(result.get("books_total_value", result.get("total_value", 0.0)))
                 await send(
                     {
                         "type": "pricing_update",
@@ -1164,6 +1311,13 @@ async def live_voice(websocket: WebSocket) -> None:
                     user_room_size=args.get("user_room_size"),
                 )
                 if session.calibration is not None:
+                    sweep_manager.calibration = session.calibration
+                    sweep_manager.room_measurements = dict(session.room_measurements)
+                    sweep_manager.stats.calibration_method = session.calibration.method
+                    sweep_manager.stats.calibration_confidence = session.calibration.confidence
+                    sweep_manager.stats.room_floor_area_m2 = result.get("floor_area_m2")
+                    sweep_manager.stats.room_wall_area_m2 = result.get("wall_area_m2")
+                    sweep_manager.stats.room_ceiling_height_m = result.get("ceiling_height_m")
                     await send(
                         {
                             "type": "measurement_update",
@@ -1291,7 +1445,9 @@ async def live_voice(websocket: WebSocket) -> None:
                     "text": deque(),
                     "audio": deque(),
                     "video": deque(),
+                    "video_frame": deque(),
                     "camera_state": deque(),
+                    "control": deque(),
                 }
                 while True:
                     raw = await websocket.receive_text()
@@ -1312,8 +1468,8 @@ async def live_voice(websocket: WebSocket) -> None:
                         now = time.monotonic()
                         window = windows[kind]
                         period, limit = (
-                            (60, 20)
-                            if kind == "text"
+                            (60, 40)
+                            if kind in {"text", "control"}
                             else (1, 100 if kind == "audio" else 5)
                         )
                         while window and now - window[0] >= period:
@@ -1323,7 +1479,29 @@ async def live_voice(websocket: WebSocket) -> None:
                         window.append(now)
                         session.updated_at = now
 
-                        if kind == "camera_state":
+                        if kind == "control":
+                            action = str(message.get("action") or "").strip().lower()
+                            if action == "start_sweep":
+                                await _start_sweep_session(session, websocket=websocket, send_fn=send)
+                                await send(_inventory_payload(session))
+                                await send({"type": "state", "state": _ui_state(session)})
+                            elif action == "stop_sweep":
+                                async def _finish_stop_sweep() -> None:
+                                    await _stop_sweep_session(session, websocket=websocket, send_fn=send)
+                                    await send(_inventory_payload(session))
+                                    await send({"type": "state", "state": _ui_state(session)})
+
+                                track(asyncio.create_task(_finish_stop_sweep()))
+                            elif action == "download_packet":
+                                await send(
+                                    {
+                                        "type": "claim_packet_ready",
+                                        "url": f"/api/claim-packet/{session.session_id}",
+                                    }
+                                )
+                            else:
+                                raise ValueError(f"Unknown control action: {action}")
+                        elif kind == "camera_state":
                             enabled = message.get("enabled")
                             if not isinstance(enabled, bool):
                                 raise ValueError("Camera state must be true or false")
@@ -1366,9 +1544,10 @@ async def live_voice(websocket: WebSocket) -> None:
                             if not isinstance(encoded, str):
                                 raise ValueError("Missing media data")
                             data = base64.b64decode(encoded, validate=True)
-                            if not data or len(data) > (512_000 if kind == "video" else 128_000):
+                            is_video = kind in {"video", "video_frame"}
+                            if not data or len(data) > (512_000 if is_video else 128_000):
                                 raise ValueError("Invalid media size")
-                            if kind == "video":
+                            if is_video:
                                 if not data.startswith(b"\xff\xd8\xff"):
                                     raise ValueError("Camera frames must be JPEG images")
                                 if set_camera_mode(session, True):
@@ -1387,45 +1566,11 @@ async def live_voice(websocket: WebSocket) -> None:
                                     video=types.Blob(data=data, mime_type="image/jpeg")
                                 )
                                 if (
-                                    session.frame_sampler.is_active
+                                    (sweep_manager.is_sweeping or session.frame_sampler.is_active)
                                     and session.frame_sampler.should_capture()
-                                    and not session.frame_process_lock.locked()
                                 ):
-                                    async def _run_background_frame(frame_bytes: bytes = data) -> None:
-                                        async with session.frame_process_lock:
-                                            session_client = _client(session) if _has_api_key(session) else None
-
-                                            async def _detect_fn(fb: bytes, frame_index: int = 0):
-                                                return await _call_pipeline_fn(
-                                                    detect_spines,
-                                                    fb,
-                                                    frame_index=frame_index,
-                                                    model_id=session.flash_model,
-                                                    client=session_client,
-                                                )
-
-                                            async def _ocr_fn(texts: list[str]):
-                                                return await _call_pipeline_fn(
-                                                    identify_books_batch,
-                                                    texts,
-                                                    model_id=session.flash_model,
-                                                    client=session_client,
-                                                )
-
-                                            _ocr_fn.__name__ = "identify_books_batch"
-                                            summary = await session.frame_sampler.process_frame(
-                                                frame_bytes,
-                                                session.book_tracker,
-                                                _detect_fn,
-                                                _ocr_fn,
-                                            )
-                                            if summary.get("new_books"):
-                                                session.revision += 1
-                                            _apply_calibration_to_books(session)
-                                            await send(_inventory_payload(session))
-                                            await send({"type": "state", "state": _ui_state(session)})
-
-                                    track(asyncio.create_task(_run_background_frame()))
+                                    frame_task = await sweep_manager.process_frame(data)
+                                    track(frame_task)
                             else:
                                 if len(data) % 2:
                                     raise ValueError("Audio must be PCM16")
@@ -1530,6 +1675,7 @@ async def live_voice(websocket: WebSocket) -> None:
         for task in list(tasks):
             task.cancel()
         await asyncio.gather(*list(tasks), return_exceptions=True)
+        await sweep_manager.cancel()
         for item in session.tool_activity:
             if item["phase"] == "running":
                 item.update(phase="cancelled", headline="Connection ended")
@@ -1538,6 +1684,8 @@ async def live_voice(websocket: WebSocket) -> None:
         session.updated_at = time.monotonic()
         with contextlib.suppress(Exception):
             await websocket.close()
+        if ephemeral:
+            await discard_session(session)
 
 
 @app.get("/")

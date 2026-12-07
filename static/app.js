@@ -17,6 +17,24 @@ const roomSummaryEl = document.querySelector("#roomSummary");
 const scanStatusEl = document.querySelector("#scanStatus");
 const callStatusEl = document.querySelector("#callStatus");
 const sweepBadgeEl = document.querySelector("#sweepBadge");
+const sweepBtn = document.querySelector("#sweepBtn");
+const sweepBtnText = document.querySelector("#sweepBtnText");
+const sweepDotEl = document.querySelector("#sweepDot");
+const sweepPhaseLabelEl = document.querySelector("#sweepPhaseLabel");
+const sweepTimerEl = document.querySelector("#sweepTimer");
+const hudStatsBadgeEl = document.querySelector("#hudStatsBadge");
+const overlayBookCountEl = document.querySelector("#overlayBookCount");
+const overlayTotalValueEl = document.querySelector("#overlayTotalValue");
+const toastRegionEl = document.querySelector("#toastRegion");
+const inventorySidebarEl = document.querySelector("#inventorySidebar");
+const mobileInventoryBtn = document.querySelector("#mobileInventoryBtn");
+const mobileBookCountEl = document.querySelector("#mobileBookCount");
+const closeMobileInventoryBtn = document.querySelector("#closeMobileInventoryBtn");
+const sweepCompleteCardEl = document.querySelector("#sweepCompleteCard");
+const completeBookCountEl = document.querySelector("#completeBookCount");
+const completeTotalValueEl = document.querySelector("#completeTotalValue");
+const completeFloorAreaEl = document.querySelector("#completeFloorArea");
+const completeMetaTextEl = document.querySelector("#completeMetaText");
 const modelLabelEl = document.querySelector("#modelLabel");
 const processingIndicatorEl = document.querySelector("#processingIndicator");
 const micButton = document.querySelector("#micButton");
@@ -68,6 +86,9 @@ let inputSource = null;
 let audioStream = null;
 let cameraStream = null;
 let frameTimer = null;
+let sweepTimerInterval = null;
+let sweepStartedAtMs = null;
+let lastSweepPhase = "idle";
 let nextPlaybackTime = 0;
 const playbackSources = new Set();
 const seenBookKeys = new Set();
@@ -83,6 +104,8 @@ let state = {
   room_measurements: {},
   calibration: null,
   sweep_active: false,
+  sweep_stats: { phase: "idle", elapsed_seconds: 0 },
+  sweep_complete_data: null,
   packet_ready: false,
   live_model: "gemini-3.8-live",
   flash_model: "gemini-3.8-flash",
@@ -120,6 +143,67 @@ function formatMoney(value) {
   }).format(Number.isFinite(num) ? num : 0);
 }
 
+function showToast(text) {
+  if (!toastRegionEl || setupDialog?.open) return;
+  const toast = document.createElement("div");
+  toast.className = "toast-pill";
+  toast.textContent = text;
+  toastRegionEl.appendChild(toast);
+  while (toastRegionEl.children.length > 3) {
+    toastRegionEl.firstElementChild?.remove();
+  }
+  window.setTimeout(() => {
+    toast.classList.add("toast-leaving");
+    window.setTimeout(() => toast.remove(), 220);
+  }, 2800);
+}
+
+function formatTimer(seconds) {
+  const safe = Math.max(0, Math.floor(Number(seconds || 0)));
+  const mins = String(Math.floor(safe / 60)).padStart(2, "0");
+  const secs = String(safe % 60).padStart(2, "0");
+  return `${mins}:${secs}`;
+}
+
+function updateSweepTimerDisplay() {
+  if (!sweepTimerEl) return;
+  if (sweepStartedAtMs != null) {
+    const secs = (Date.now() - sweepStartedAtMs) / 1000;
+    sweepTimerEl.textContent = formatTimer(secs);
+  } else if (state.sweep_stats?.elapsed_seconds) {
+    sweepTimerEl.textContent = formatTimer(state.sweep_stats.elapsed_seconds);
+  } else {
+    sweepTimerEl.textContent = "00:00";
+  }
+}
+
+function startLocalSweepTimer(elapsedSeconds = 0) {
+  sweepStartedAtMs = Date.now() - Math.max(0, Number(elapsedSeconds || 0)) * 1000;
+  updateSweepTimerDisplay();
+  if (!sweepTimerInterval) {
+    sweepTimerInterval = window.setInterval(updateSweepTimerDisplay, 500);
+  }
+}
+
+function stopLocalSweepTimer(finalElapsed = null) {
+  if (sweepTimerInterval) {
+    window.clearInterval(sweepTimerInterval);
+    sweepTimerInterval = null;
+  }
+  sweepStartedAtMs = null;
+  if (finalElapsed != null && sweepTimerEl) {
+    sweepTimerEl.textContent = formatTimer(finalElapsed);
+  } else {
+    updateSweepTimerDisplay();
+  }
+}
+
+function setMobileInventoryOpen(open) {
+  if (!inventorySidebarEl) return;
+  inventorySidebarEl.classList.toggle("mobile-open", open);
+  mobileInventoryBtn?.setAttribute("aria-expanded", String(open));
+}
+
 function setStatus(text, tone = "") {
   callStatusEl.textContent = text;
   callStatusEl.className = `status-pill ${tone}`.trim();
@@ -142,13 +226,106 @@ function render() {
   renderTeam();
   renderModelSummary();
   renderSetupPanel();
+  renderSweepControls();
   downloadPacketBtn.disabled = !state.packet_ready || !sessionId;
   const scanning = Boolean(state.sweep_active);
-  sweepBadgeEl.textContent = scanning ? "Scanning..." : "Ready";
+  sweepBadgeEl.textContent = scanning ? "Scanning..." : (state.sweep_stats?.phase === "complete" ? "Complete" : "Ready");
   sweepBadgeEl.className = `status-pill ${scanning ? "info" : "neutral"}`.trim();
   if (scanStatusEl) {
     scanStatusEl.textContent = scanning ? "Scanning..." : "Ready";
     scanStatusEl.className = `status-pill ${scanning ? "info" : "neutral"}`.trim();
+  }
+}
+
+function renderSweepControls() {
+  const stats = state.sweep_stats || {};
+  const phase = stats.phase || (state.sweep_active ? "sweeping" : "idle");
+  lastSweepPhase = phase;
+
+  const bookCount = state.book_count ?? (state.books || []).length;
+  const totalVal = Number(state.total_value || 0);
+
+  if (mobileBookCountEl) {
+    mobileBookCountEl.textContent = String(bookCount);
+  }
+  if (overlayBookCountEl) {
+    overlayBookCountEl.textContent = String(bookCount);
+  }
+  if (hudStatsBadgeEl) {
+    hudStatsBadgeEl.hidden = !cameraStream && bookCount === 0 && totalVal <= 0;
+  }
+  if (overlayTotalValueEl) {
+    overlayTotalValueEl.hidden = totalVal <= 0;
+    overlayTotalValueEl.textContent = formatMoney(totalVal);
+  }
+
+  if (sweepDotEl) {
+    sweepDotEl.className = `sweep-dot ${phase}`;
+  }
+  if (sweepPhaseLabelEl) {
+    const labels = {
+      idle: "Ready",
+      greeting: "Greeting",
+      calibrating: "Calibrating",
+      sweeping: "Sweeping",
+      processing: "Pricing & Measuring",
+      complete: "Complete",
+      error: "Attention",
+    };
+    sweepPhaseLabelEl.textContent = labels[phase] || "Ready";
+  }
+
+  if (phase === "sweeping") {
+    if (sweepStartedAtMs == null) {
+      startLocalSweepTimer(stats.elapsed_seconds || 0);
+    }
+  } else {
+    stopLocalSweepTimer(stats.elapsed_seconds);
+  }
+
+  if (sweepBtn && sweepBtnText) {
+    if (phase === "sweeping") {
+      sweepBtn.disabled = false;
+      sweepBtn.className = "sweep-action-btn sweep-active";
+      sweepBtnText.textContent = "Stop Sweep";
+    } else if (phase === "processing") {
+      sweepBtn.disabled = true;
+      sweepBtn.className = "sweep-action-btn sweep-processing";
+      sweepBtnText.textContent = "Processing...";
+    } else if (phase === "complete") {
+      sweepBtn.disabled = false;
+      sweepBtn.className = "sweep-action-btn sweep-idle";
+      sweepBtnText.textContent = "Resume Sweep";
+    } else {
+      sweepBtn.disabled = false;
+      sweepBtn.className = "sweep-action-btn sweep-idle";
+      sweepBtnText.textContent = "Begin Sweep";
+    }
+  }
+
+  const completeData = state.sweep_complete_data;
+  if (sweepCompleteCardEl) {
+    if (completeData && phase === "complete") {
+      sweepCompleteCardEl.hidden = false;
+      if (completeBookCountEl) completeBookCountEl.textContent = String(completeData.total_books ?? bookCount);
+      if (completeTotalValueEl) completeTotalValueEl.textContent = formatMoney(completeData.total_value ?? totalVal);
+      if (completeFloorAreaEl) {
+        completeFloorAreaEl.textContent =
+          completeData.floor_area_m2 != null ? `${Number(completeData.floor_area_m2).toFixed(1)} m²` : "—";
+      }
+      if (completeMetaTextEl) {
+        const parts = [];
+        if (completeData.books_api_priced || completeData.books_estimated) {
+          parts.push(`${completeData.books_api_priced || 0} API priced · ${completeData.books_estimated || 0} estimated`);
+        }
+        if (completeData.most_expensive?.title) {
+          parts.push(`Top: ${completeData.most_expensive.title} (${formatMoney(completeData.most_expensive.price)})`);
+        }
+        completeMetaTextEl.textContent = parts.join(" · ");
+      }
+    } else {
+      sweepCompleteCardEl.hidden = true;
+    }
   }
 }
 
@@ -406,6 +583,10 @@ function handleInventoryUpdate(message) {
   const books = message.books ?? data.books ?? [];
   const bookCount = message.book_count ?? data.total_count ?? books.length;
   const totalValue = message.total_value ?? data.total_value ?? 0;
+  const newTitles = message.new_titles ?? data.new_titles ?? [];
+  if (Array.isArray(newTitles) && newTitles.length) {
+    showToast(`Spotted: ${newTitles[newTitles.length - 1]}`);
+  }
   setState({
     book_count: bookCount,
     non_book_count: message.non_book_count ?? (state.non_book_items || []).length,
@@ -417,6 +598,7 @@ function handleInventoryUpdate(message) {
     room_measurements: message.room_measurements ?? state.room_measurements ?? {},
     calibration: message.calibration !== undefined ? message.calibration : state.calibration,
     sweep_active: message.sweep_active !== undefined ? Boolean(message.sweep_active) : state.sweep_active,
+    sweep_stats: message.sweep_stats ?? state.sweep_stats,
     packet_ready: message.packet_ready !== undefined ? Boolean(message.packet_ready) : state.packet_ready,
   });
 }
@@ -544,6 +726,23 @@ function connectLive() {
         applyToolEvent(message);
       } else if (message.type === "inventory_update") {
         handleInventoryUpdate(message);
+      } else if (message.type === "sweep_stats") {
+        const stats = message.data || {};
+        setState({
+          sweep_stats: stats,
+          sweep_active: stats.phase === "sweeping",
+          book_count: stats.unique_books ?? state.book_count,
+          total_value: stats.total_value > 0 ? stats.total_value : state.total_value,
+        });
+      } else if (message.type === "sweep_complete") {
+        const data = message.data || {};
+        showToast(`Sweep complete: ${data.total_books || 0} books (${formatMoney(data.total_value || 0)})`);
+        setState({
+          sweep_active: false,
+          sweep_stats: data.stats || { ...(state.sweep_stats || {}), phase: "complete" },
+          sweep_complete_data: data,
+          total_value: data.total_value ?? state.total_value,
+        });
       } else if (message.type === "pricing_update") {
         const data = message.data || {};
         const priceEntries = Array.isArray(data.prices) ? data.prices : [];
@@ -907,10 +1106,58 @@ async function applyManualModelOverride() {
   }
 }
 
+async function toggleSweep() {
+  try {
+    await unlockAudio();
+    await connectLive();
+    const isSweeping = (state.sweep_stats?.phase === "sweeping") || Boolean(state.sweep_active);
+    if (!isSweeping) {
+      if (!cameraStream && navigator.mediaDevices?.getUserMedia) {
+        await startCamera();
+      }
+      if (!liveSocket || liveSocket.readyState !== WebSocket.OPEN) return;
+      liveSocket.send(JSON.stringify({ type: "control", action: "start_sweep" }));
+      startLocalSweepTimer(0);
+      setState({
+        sweep_active: true,
+        sweep_complete_data: null,
+        sweep_stats: { ...(state.sweep_stats || {}), phase: "sweeping", elapsed_seconds: 0 },
+      });
+    } else {
+      if (!liveSocket || liveSocket.readyState !== WebSocket.OPEN) return;
+      liveSocket.send(JSON.stringify({ type: "control", action: "stop_sweep" }));
+      stopLocalSweepTimer();
+      setState({
+        sweep_active: false,
+        sweep_stats: { ...(state.sweep_stats || {}), phase: "processing" },
+      });
+    }
+  } catch (error) {
+    appendSystem(`Sweep action failed: ${error.message}`);
+  }
+}
+
 micButton.addEventListener("click", () => (isRecording ? stopLiveVoice() : startLiveVoice()));
 muteButton.addEventListener("click", toggleMute);
 cameraButton.addEventListener("click", () => (cameraStream ? stopCamera() : startCamera()));
-newSweepButton.addEventListener("click", () => createSession(false));
+sweepBtn?.addEventListener("click", toggleSweep);
+mobileInventoryBtn?.addEventListener("click", () => {
+  const isOpen = inventorySidebarEl?.classList.contains("mobile-open");
+  setMobileInventoryOpen(!isOpen);
+});
+closeMobileInventoryBtn?.addEventListener("click", () => setMobileInventoryOpen(false));
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && inventorySidebarEl?.classList.contains("mobile-open")) {
+    setMobileInventoryOpen(false);
+  }
+});
+newSweepButton.addEventListener("click", () => {
+  stopLocalSweepTimer(0);
+  setMobileInventoryOpen(false);
+  state.sweep_complete_data = null;
+  state.sweep_stats = { phase: "idle", elapsed_seconds: 0 };
+  createSession(false);
+});
 openSetupBtn?.addEventListener("click", () => {
   overrideStatusText.textContent = "";
   setupDialog?.showModal();

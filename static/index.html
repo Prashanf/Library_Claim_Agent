@@ -60,6 +60,23 @@
                 <span class="rec-dot" aria-hidden="true"></span>
                 Agent is watching
               </span>
+              <div id="hudSweepBar" class="hud-sweep-bar" aria-live="polite">
+                <span id="sweepDot" class="sweep-dot" aria-hidden="true"></span>
+                <span id="sweepPhaseLabel" class="hud-phase">Idle</span>
+                <span id="sweepTimer" class="hud-timer">00:00</span>
+              </div>
+              <div id="hudStatsBadge" class="hud-stats-badge" hidden>
+                <strong id="overlayBookCount" class="hud-book-count">0</strong>
+                <span class="hud-book-label">books</span>
+                <span id="overlayTotalValue" class="hud-total-value" hidden>$0.00</span>
+              </div>
+              <div
+                id="toastRegion"
+                class="toast-container"
+                role="region"
+                aria-label="Sweep notifications"
+                aria-live="polite"
+              ></div>
             </div>
 
             <div class="controls" role="group" aria-label="Call and camera controls">
@@ -103,6 +120,25 @@
                 <span class="control-label">New sweep</span>
               </button>
             </div>
+
+            <div class="sweep-action-row">
+              <button
+                id="sweepBtn"
+                class="sweep-action-btn sweep-idle"
+                type="button"
+              >
+                <span id="sweepBtnText">Begin Sweep</span>
+              </button>
+              <button
+                id="mobileInventoryBtn"
+                class="secondary-button mobile-inventory-btn"
+                type="button"
+                aria-expanded="false"
+                aria-controls="inventorySidebar"
+              >
+                Inventory (<span id="mobileBookCount">0</span>)
+              </button>
+            </div>
           </div>
 
           <section class="card transcript-card" aria-label="Voice conversation transcript">
@@ -133,7 +169,34 @@
           </section>
         </section>
 
-        <aside class="inventory-column" aria-label="Live library inventory">
+        <aside id="inventorySidebar" class="inventory-column" aria-label="Live library inventory">
+          <div class="mobile-drawer-bar">
+            <span class="card-hint">Sweep Inventory</span>
+            <button id="closeMobileInventoryBtn" class="secondary-button" type="button">Done</button>
+          </div>
+
+          <section id="sweepCompleteCard" class="card sweep-complete-card" hidden>
+            <div class="card-head">
+              <h2 class="card-title">Sweep Complete</h2>
+              <span class="status-pill">Ready</span>
+            </div>
+            <div class="complete-stats-grid">
+              <div class="metric-box">
+                <span class="metric-label">Books</span>
+                <strong id="completeBookCount" class="metric-value">0</strong>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">Total Value</span>
+                <strong id="completeTotalValue" class="metric-value">$0.00</strong>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">Floor Area</span>
+                <strong id="completeFloorArea" class="metric-value">—</strong>
+              </div>
+            </div>
+            <p id="completeMetaText" class="card-hint"></p>
+          </section>
+
           <section class="card summary-card">
             <h2 class="card-title">Inventory Summary</h2>
             <div class="metrics-grid">
