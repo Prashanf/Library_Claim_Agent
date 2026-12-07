@@ -144,6 +144,7 @@
               <div class="metric-box">
                 <span class="metric-label">Total Value</span>
                 <strong id="totalValue" class="metric-value">$0.00</strong>
+                <span id="pricingBreakdown" class="metric-sub">Pending pricing</span>
               </div>
               <div class="metric-box">
                 <span class="metric-label">Non-Book Items</span>
@@ -171,6 +172,16 @@
             <ul id="booksList" class="inventory-list" tabindex="0" aria-label="Detected books list">
               <li class="empty-item">No books detected yet. Pan slowly across your shelves with the camera on.</li>
             </ul>
+            <div id="libraryValueSummary" class="library-value-summary" hidden>
+              <div class="value-summary-row">
+                <span class="card-hint">Books Replacement Value</span>
+                <strong id="summaryTotalVal" class="summary-total">$0.00</strong>
+              </div>
+              <div class="value-summary-meta">
+                <span id="summaryCounts" class="card-hint">0 priced</span>
+                <span id="summaryTopBook" class="card-hint"></span>
+              </div>
+            </div>
           </section>
 
           <section class="card nonbook-card">

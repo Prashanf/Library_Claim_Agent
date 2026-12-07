@@ -38,6 +38,13 @@ class TrackedBook:
     spine_height_cm: float | None = None
     spine_width_cm: float | None = None
     measurement_confidence: float | None = None
+    isbn: str | None = None
+    replacement_value: float | None = None
+    currency: str = "USD"
+    price_source: str | None = None
+    price_source_url: str | None = None
+    price_retrieved_at: str | None = None
+    price_confidence: float | None = None
     frame_indices: list[int] = field(default_factory=list)
     confidence: float = 0.0
     times_seen: int = 0
@@ -53,6 +60,13 @@ class TrackedBook:
             "spine_height_cm": self.spine_height_cm,
             "spine_width_cm": self.spine_width_cm,
             "measurement_confidence": self.measurement_confidence,
+            "isbn": self.isbn,
+            "replacement_value": self.replacement_value,
+            "currency": self.currency,
+            "price_source": self.price_source,
+            "price_source_url": self.price_source_url,
+            "price_retrieved_at": self.price_retrieved_at,
+            "price_confidence": self.price_confidence,
             "frame_indices": list(self.frame_indices),
             "confidence": self.confidence,
             "times_seen": self.times_seen,
@@ -193,6 +207,31 @@ class BookTracker:
                 book.spine_height_cm = height_cm
                 book.spine_width_cm = width_cm
                 book.measurement_confidence = confidence
+                return True
+        return False
+
+    def update_price(
+        self,
+        book_id: str,
+        price: float,
+        currency: str,
+        source: str,
+        source_url: str,
+        isbn: str | None,
+        retrieved_at: str,
+        confidence: float,
+    ) -> bool:
+        """Find the tracked book by ID and store sourced replacement pricing fields."""
+        for book in self.books:
+            if book.book_id == book_id:
+                book.replacement_value = price
+                book.currency = currency
+                book.price_source = source
+                book.price_source_url = source_url or None
+                if isbn:
+                    book.isbn = isbn
+                book.price_retrieved_at = retrieved_at
+                book.price_confidence = confidence
                 return True
         return False
 

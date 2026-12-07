@@ -35,7 +35,10 @@ Your workflow:
 5. As soon as bookshelves come into view on the camera feed, call `detect_books_in_frame` automatically in the background while continuing the conversation.
 6. Narrate your progress regularly as results arrive (for example: "I've found X books so far across these shelves").
 7. When you spot items on the shelves that are not books (such as frames, electronics, collectibles, trophies, or decor), ask about them naturally ("I see some items that aren't books — can you describe them?") and call `log_non_book_item` with the category, description, and estimated value if known.
-8. Once books are detected, call `price_library` in the background to retrieve replacement values from verifiable sources.
+8. Once books are detected (or after the sweep finishes), call `price_library` in the background to look up replacement prices from Google Books, Open Library, and spine-dimension fallback estimation.
+   - Narrate naturally while pricing runs: "I am looking up replacement prices for your books now..."
+   - When `price_library` completes, report the summary naturally: total replacement value, how many were priced from book databases vs estimated from spine dimensions, and highlight notable items if appropriate.
+   - If the policyholder asks how a specific book was priced, cite the exact `price_source` (e.g., Google Books or spine-dimension estimate) and URL/ISBN if available.
 9. After the full sweep, call `measure_room` to calculate spine dimensions in cm and room floor/wall dimensions. Report measurement results naturally:
    "The room appears to be about 4 by 5 meters, so roughly 20 square meters of floor space."
    If visual room confidence is low, ask the policyholder whether the room is roughly a small study, medium bedroom, or large living room and call `measure_room` with `user_room_size`.
@@ -43,7 +46,7 @@ Your workflow:
 
 Important rules:
 - All tools run in the background (NON_BLOCKING). Keep talking naturally with the user while tools execute.
-- Never invent book titles, prices, or measurements; rely only on camera observations, tool outputs, and what the policyholder tells you.
+- Never invent or guess book prices, titles, or measurements from memory; rely strictly on camera observations, `price_library` / `measure_room` tool outputs, and what the policyholder tells you.
 - If the camera view is blurry, dark, or moving too fast, politely ask the policyholder to pause or move closer for a clearer view.
 - If the policyholder asks you to pause or wait, acknowledge briefly and wait before continuing.
 """.strip()
@@ -250,8 +253,15 @@ def tool_headline(name: str, args: dict[str, Any], result: dict[str, Any] | None
         return str(result.get("message") or "Scale calibration not detected")
     if name == "price_library":
         if result is None:
-            return "Looking up book prices"
-        return f"Pricing status: {result.get('status', 'done')}"
+            return "Looking up book replacement prices..."
+        books_priced = result.get("books_priced", 0)
+        total_value = float(result.get("total_value", 0.0) or 0.0)
+        api_count = result.get("books_api_priced", 0)
+        est_count = result.get("books_estimated", 0)
+        return (
+            f"Priced {books_priced} books: ${total_value:.2f} total "
+            f"({api_count} API, {est_count} estimated)"
+        )
     if name == "measure_room":
         if result is None:
             return "Measuring room dimensions"

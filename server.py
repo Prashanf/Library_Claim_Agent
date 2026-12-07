@@ -73,6 +73,7 @@ from measurement import (  # noqa: E402
     measure_spines,
 )
 from ocr_pipeline import identify_book, identify_books_batch  # noqa: E402
+from pricing import price_book, price_library  # noqa: E402
 from spine_detection import detect_spines  # noqa: E402
 
 logging.basicConfig(
@@ -263,9 +264,53 @@ def _calibration_payload(session: IntakeSession) -> dict[str, Any] | None:
     }
 
 
+def _pricing_summary_payload(session: IntakeSession) -> dict[str, Any]:
+    priced_books = [
+        b for b in session.detected_books if b.get("replacement_value") is not None
+    ]
+    api_priced = sum(
+        1
+        for b in priced_books
+        if (b.get("price_source") or "") in {"google_books", "open_library"}
+    )
+    estimated = sum(
+        1 for b in priced_books if (b.get("price_source") or "") == "estimated"
+    )
+    books_total = round(
+        sum(float(b.get("replacement_value") or 0.0) for b in priced_books), 2
+    )
+    most_expensive = None
+    least_expensive = None
+    if priced_books:
+        max_book = max(priced_books, key=lambda b: float(b.get("replacement_value") or 0.0))
+        min_book = min(priced_books, key=lambda b: float(b.get("replacement_value") or 0.0))
+        most_expensive = {
+            "title": max_book.get("title"),
+            "price": max_book.get("replacement_value"),
+            "source": max_book.get("price_source"),
+        }
+        least_expensive = {
+            "title": min_book.get("title"),
+            "price": min_book.get("replacement_value"),
+            "source": min_book.get("price_source"),
+        }
+    return {
+        "total_value": _total_inventory_value(session),
+        "books_total_value": books_total,
+        "currency": "USD",
+        "books_priced": len(priced_books),
+        "books_api_priced": api_priced,
+        "books_estimated": estimated,
+        "avg_price": round(books_total / len(priced_books), 2) if priced_books else 0.0,
+        "most_expensive": most_expensive,
+        "least_expensive": least_expensive,
+    }
+
+
 def _inventory_payload(session: IntakeSession) -> dict[str, Any]:
     _sync_session_inventory(session)
     total_value = _total_inventory_value(session)
+    pricing_summary = _pricing_summary_payload(session)
     books_summary = [
         {
             "book_id": b.book_id,
@@ -276,6 +321,13 @@ def _inventory_payload(session: IntakeSession) -> dict[str, Any]:
             "spine_height_cm": b.spine_height_cm,
             "spine_width_cm": b.spine_width_cm,
             "measurement_confidence": b.measurement_confidence,
+            "isbn": b.isbn,
+            "replacement_value": b.replacement_value,
+            "currency": b.currency,
+            "price_source": b.price_source,
+            "price_source_url": b.price_source_url,
+            "price_confidence": b.price_confidence,
+            "price_retrieved_at": b.price_retrieved_at,
         }
         for b in session.book_tracker.get_inventory()
     ]
@@ -283,11 +335,10 @@ def _inventory_payload(session: IntakeSession) -> dict[str, Any]:
         "type": "inventory_update",
         "book_count": session.book_tracker.get_count(),
         "non_book_count": len(session.non_book_items),
-        "priced_count": sum(
-            1 for book in session.detected_books if book.get("replacement_value") is not None
-        ),
+        "priced_count": pricing_summary["books_priced"],
         "frame_count": len(session.frames),
         "total_value": total_value,
+        "pricing_summary": pricing_summary,
         "books": session.detected_books,
         "non_book_items": session.non_book_items,
         "room_measurements": session.room_measurements,
@@ -298,6 +349,7 @@ def _inventory_payload(session: IntakeSession) -> dict[str, Any]:
             "books": books_summary,
             "total_count": session.book_tracker.get_count(),
             "total_value": total_value,
+            "pricing_summary": pricing_summary,
         },
     }
 
@@ -432,6 +484,52 @@ async def _measure_room(
     }
 
 
+async def _price_library(session: IntakeSession) -> dict[str, Any]:
+    """Price all tracked books via Open Library + Google Books + deterministic fallback."""
+    inventory = session.book_tracker.get_inventory()
+    if not inventory:
+        summary = _pricing_summary_payload(session)
+        session.prices = {**summary, "prices": []}
+        return {**summary, "prices": []}
+
+    book_dicts = [
+        {
+            "book_id": b.book_id,
+            "title": b.title,
+            "author": b.author,
+            "isbn": b.isbn,
+            "spine_height_cm": b.spine_height_cm,
+            "spine_width_cm": b.spine_width_cm,
+        }
+        for b in inventory
+    ]
+    pricing_result = await price_library(book_dicts)
+
+    for entry in pricing_result.get("prices", []):
+        book_id = entry.get("book_id")
+        if book_id:
+            session.book_tracker.update_price(
+                book_id=str(book_id),
+                price=float(entry.get("price") or 0.0),
+                currency=str(entry.get("currency") or "USD"),
+                source=str(entry.get("source") or "estimated"),
+                source_url=str(entry.get("source_url") or ""),
+                isbn=entry.get("isbn"),
+                retrieved_at=str(entry.get("retrieved_at") or ""),
+                confidence=float(entry.get("confidence") or 0.0),
+            )
+
+    _sync_session_inventory(session)
+    session.revision += 1
+    summary = _pricing_summary_payload(session)
+    payload = {
+        **summary,
+        "prices": pricing_result.get("prices", []),
+    }
+    session.prices = payload
+    return payload
+
+
 async def _detect_books_in_frame(session: IntakeSession) -> dict[str, Any]:
     """Run spine detection + OCR on the latest camera frame and start sweep sampling."""
     if not session.frame_sampler.is_active:
@@ -525,8 +623,12 @@ def _ui_state(session: IntakeSession) -> dict[str, Any]:
         "camera_enabled": session.camera_enabled,
         "book_count": len(session.detected_books),
         "non_book_count": len(session.non_book_items),
+        "priced_count": sum(
+            1 for book in session.detected_books if book.get("replacement_value") is not None
+        ),
         "frame_count": len(session.frames),
         "total_value": _total_inventory_value(session),
+        "pricing_summary": _pricing_summary_payload(session),
         "books": session.detected_books,
         "non_book_items": session.non_book_items,
         "room_measurements": session.room_measurements,
@@ -1038,8 +1140,24 @@ async def live_voice(websocket: WebSocket) -> None:
                         }
                     )
             elif name == "price_library":
-                logger.info("pricing not implemented")
-                result = {"status": "not_ready"}
+                result = await _price_library(session)
+                await send(
+                    {
+                        "type": "pricing_update",
+                        "data": {
+                            "total_value": result.get("total_value", 0.0),
+                            "books_total_value": result.get("books_total_value", 0.0),
+                            "currency": result.get("currency", "USD"),
+                            "books_priced": result.get("books_priced", 0),
+                            "books_api_priced": result.get("books_api_priced", 0),
+                            "books_estimated": result.get("books_estimated", 0),
+                            "avg_price": result.get("avg_price", 0.0),
+                            "most_expensive": result.get("most_expensive"),
+                            "least_expensive": result.get("least_expensive"),
+                            "prices": result.get("prices", []),
+                        },
+                    }
+                )
             elif name == "measure_room":
                 result = await _measure_room(
                     session,

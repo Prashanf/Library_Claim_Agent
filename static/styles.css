@@ -577,6 +577,47 @@ input {
   white-space: nowrap;
 }
 
+.item-price.estimated {
+  color: var(--warning);
+}
+
+.item-price.pending {
+  color: var(--text-muted);
+  font-weight: 400;
+  font-style: italic;
+  font-size: 11px;
+}
+
+.metric-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.library-value-summary {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--card-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.value-summary-row,
+.value-summary-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.summary-total {
+  font-size: 14px;
+  color: var(--success);
+}
+
 .inventory-item.book-new {
   animation: bookFadeIn 450ms ease-out;
 }

@@ -18,8 +18,10 @@ class BookItem(BaseModel):
     measurement_confidence: float | None = None
     replacement_value: float | None = None
     currency: str = "USD"
+    price_source: str | None = None
     price_source_url: str | None = None
     price_retrieved_at: str | None = None
+    price_confidence: float | None = None
 
 
 class NonBookItem(BaseModel):

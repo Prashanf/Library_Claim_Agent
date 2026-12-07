@@ -4,9 +4,14 @@ const nonBookListEl = document.querySelector("#nonBookList");
 const teamFeedEl = document.querySelector("#teamFeed");
 const bookCountEl = document.querySelector("#bookCount");
 const totalValueEl = document.querySelector("#totalValue");
+const pricingBreakdownEl = document.querySelector("#pricingBreakdown");
 const nonBookCountEl = document.querySelector("#nonBookCount");
 const roomFloorEl = document.querySelector("#roomFloor");
 const pricedCountLabelEl = document.querySelector("#pricedCountLabel");
+const libraryValueSummaryEl = document.querySelector("#libraryValueSummary");
+const summaryTotalValEl = document.querySelector("#summaryTotalVal");
+const summaryCountsEl = document.querySelector("#summaryCounts");
+const summaryTopBookEl = document.querySelector("#summaryTopBook");
 const scaleStatusEl = document.querySelector("#scaleStatus");
 const roomSummaryEl = document.querySelector("#roomSummary");
 const scanStatusEl = document.querySelector("#scanStatus");
@@ -204,8 +209,38 @@ function renderMetrics() {
   bookCountEl.textContent = String(state.book_count ?? (state.books || []).length);
   nonBookCountEl.textContent = String(state.non_book_count ?? (state.non_book_items || []).length);
   totalValueEl.textContent = formatMoney(state.total_value);
-  const priced = state.priced_count ?? (state.books || []).filter((b) => b.replacement_value != null).length;
+  const books = state.books || [];
+  const pricedBooks = books.filter((b) => b.replacement_value != null);
+  const priced = state.priced_count ?? pricedBooks.length;
   pricedCountLabelEl.textContent = `${priced} priced`;
+
+  const summary = state.pricing_summary || {};
+  const apiCount = summary.books_api_priced ?? pricedBooks.filter((b) => b.price_source === "google_books" || b.price_source === "open_library").length;
+  const estCount = summary.books_estimated ?? pricedBooks.filter((b) => b.price_source === "estimated").length;
+  if (pricingBreakdownEl) {
+    if (priced > 0) {
+      pricingBreakdownEl.textContent = `${priced} books · ${apiCount} API · ${estCount} est.`;
+    } else if (books.length > 0) {
+      pricingBreakdownEl.textContent = `${books.length} pending pricing`;
+    } else {
+      pricingBreakdownEl.textContent = "Pending pricing";
+    }
+  }
+
+  if (libraryValueSummaryEl) {
+    if (priced > 0) {
+      libraryValueSummaryEl.hidden = false;
+      const booksTotal = summary.books_total_value ?? pricedBooks.reduce((acc, b) => acc + Number(b.replacement_value || 0), 0);
+      if (summaryTotalValEl) summaryTotalValEl.textContent = formatMoney(booksTotal);
+      if (summaryCountsEl) summaryCountsEl.textContent = `${priced} priced (${apiCount} DB · ${estCount} est.)`;
+      const top = summary.most_expensive || pricedBooks.reduce((best, b) => (!best || Number(b.replacement_value || 0) > Number(best.price || 0) ? { title: b.title, price: b.replacement_value } : best), null);
+      if (summaryTopBookEl) {
+        summaryTopBookEl.textContent = top && top.title ? `Highest: ${top.title} (${formatMoney(top.price)})` : "";
+      }
+    } else {
+      libraryValueSummaryEl.hidden = true;
+    }
+  }
 
   const room = state.room_measurements || {};
   const floor = room.floor_area_m2;
@@ -255,7 +290,16 @@ function renderBooks() {
           : "Dimensions pending";
       const timesSeen = Number(book.times_seen || 1);
       const seenLabel = `${timesSeen}× seen`;
-      const price = book.replacement_value != null ? formatMoney(book.replacement_value) : "";
+      let priceBadge = '<span class="item-price pending">Pricing...</span>';
+      if (book.replacement_value != null) {
+        const src = book.price_source || "unknown";
+        const isEst = src === "estimated";
+        const srcLabel = src.replaceAll("_", " ");
+        const tooltip = `Source: ${srcLabel}${book.isbn ? ` | ISBN: ${book.isbn}` : ""}`;
+        const priceClass = isEst ? "item-price estimated" : "item-price api";
+        const prefix = isEst ? "~" : "";
+        priceBadge = `<span class="${priceClass}" title="${escapeHtml(tooltip)}">${prefix}${escapeHtml(formatMoney(book.replacement_value))}</span>`;
+      }
       return `
         <li class="inventory-item ${isNew ? "book-new" : ""}">
           <div class="item-main">
@@ -264,7 +308,7 @@ function renderBooks() {
           </div>
           <div class="item-badges">
             <span class="seen-badge">${escapeHtml(seenLabel)}</span>
-            ${price ? `<span class="item-price">${escapeHtml(price)}</span>` : ""}
+            ${priceBadge}
           </div>
         </li>`;
     })
@@ -367,6 +411,7 @@ function handleInventoryUpdate(message) {
     non_book_count: message.non_book_count ?? (state.non_book_items || []).length,
     priced_count: message.priced_count ?? 0,
     total_value: totalValue,
+    pricing_summary: message.pricing_summary ?? data.pricing_summary ?? state.pricing_summary,
     books,
     non_book_items: message.non_book_items ?? state.non_book_items ?? [],
     room_measurements: message.room_measurements ?? state.room_measurements ?? {},
@@ -499,6 +544,39 @@ function connectLive() {
         applyToolEvent(message);
       } else if (message.type === "inventory_update") {
         handleInventoryUpdate(message);
+      } else if (message.type === "pricing_update") {
+        const data = message.data || {};
+        const priceEntries = Array.isArray(data.prices) ? data.prices : [];
+        const byId = new Map(priceEntries.map((p) => [p.book_id, p]));
+        const mergedBooks = (state.books || []).map((book) => {
+          const p = byId.get(book.book_id);
+          if (!p) return book;
+          return {
+            ...book,
+            replacement_value: p.price,
+            currency: p.currency || "USD",
+            price_source: p.source,
+            price_source_url: p.source_url,
+            isbn: p.isbn || book.isbn,
+            price_retrieved_at: p.retrieved_at,
+            price_confidence: p.confidence,
+          };
+        });
+        setState({
+          total_value: data.total_value ?? state.total_value,
+          priced_count: data.books_priced ?? state.priced_count,
+          pricing_summary: {
+            total_value: data.total_value ?? 0,
+            books_total_value: data.books_total_value ?? data.total_value ?? 0,
+            books_priced: data.books_priced ?? 0,
+            books_api_priced: data.books_api_priced ?? 0,
+            books_estimated: data.books_estimated ?? 0,
+            avg_price: data.avg_price ?? 0,
+            most_expensive: data.most_expensive || null,
+            least_expensive: data.least_expensive || null,
+          },
+          books: mergedBooks,
+        });
       } else if (message.type === "measurement_update") {
         const data = message.data || {};
         setState({
