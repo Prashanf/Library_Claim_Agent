@@ -52,8 +52,9 @@ def _cors_origins() -> list[str]:
 
 _load_dotenv()
 
-from agent import MODEL, build_initial_workflow_state  # noqa: E402
+from agent import MODEL, build_initial_workflow_state, run_adk_claim_workflow  # noqa: E402
 from book_tracker import BookTracker  # noqa: E402
+from claim_packet import generate_voice_summary  # noqa: E402
 from frame_sampler import FrameSampler  # noqa: E402
 from live_tools import (  # noqa: E402
     LIVE_MODEL_ID,
@@ -72,6 +73,7 @@ from measurement import (  # noqa: E402
     estimate_room_surfaces,
     measure_spines,
 )
+from non_book_detector import NonBookTracker, scan_frames_for_non_books  # noqa: E402
 from ocr_pipeline import identify_book, identify_books_batch  # noqa: E402
 from pricing import price_book, price_library  # noqa: E402
 from spine_detection import detect_spines  # noqa: E402
@@ -141,6 +143,7 @@ class IntakeSession:
     shelf_brand: str | None = None
     sweep_active: bool = False
     book_tracker: BookTracker = field(default_factory=BookTracker)
+    non_book_tracker: NonBookTracker = field(default_factory=NonBookTracker)
     frame_sampler: FrameSampler = field(default_factory=FrameSampler)
     sweep_manager: SweepManager | None = None
     frame_process_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -244,10 +247,16 @@ def _sync_session_inventory(session: IntakeSession) -> None:
             session.room_measurements = sm.room_measurements
         if sm.pricing_result:
             session.prices = sm.pricing_result
+        pkt = sm.get_claim_packet()
+        if pkt is not None:
+            session.packet_ready = True
+            session.last_workflow = {**(session.last_workflow or {}), "claim_packet": pkt}
         session.frames = sm.sweep_frames or session.frame_sampler.stored_frames
     else:
         session.frames = session.frame_sampler.stored_frames
     session.detected_books = session.book_tracker.to_session_dicts()
+    if session.non_book_tracker.get_items():
+        session.non_book_items = session.non_book_tracker.to_session_dicts()
 
 
 def _ensure_sweep_manager(
@@ -263,12 +272,14 @@ def _ensure_sweep_manager(
 
         session.sweep_manager = SweepManager(
             book_tracker=session.book_tracker,
+            non_book_tracker=session.non_book_tracker,
             websocket=websocket,
             send_fn=send_fn,
             on_state_sync=_sync_cb,
             flash_model_fn=lambda: session.flash_model,
             client_fn=lambda: _client(session) if _has_api_key(session) else None,
             shelf_brand_fn=lambda: session.shelf_brand,
+            session_id=session.session_id,
             max_stored_frames=MAX_CAPTURED_FRAMES,
         )
         if session.calibration is not None:
@@ -1064,16 +1075,85 @@ def _stub_claim_packet_response(session: IntakeSession) -> Response:
     )
 
 
+def _claim_packet_download_response(session: IntakeSession) -> Response:
+    if session.sweep_manager is not None:
+        packet = session.sweep_manager.get_claim_packet()
+        if packet:
+            cid = str(packet.get("claim_id") or session.session_id)[:8]
+            return Response(
+                content=json.dumps(packet, indent=2),
+                media_type="application/json",
+                headers={
+                    "Content-Disposition": f'attachment; filename="claim_packet_{cid}.json"'
+                },
+            )
+    return _stub_claim_packet_response(session)
+
+
 @app.get("/api/sessions/{session_id}/packet")
 def download_session_packet(session_id: str, request: Request) -> Response:
     session = owned_session(session_id, request.cookies.get("library_owner"))
-    return _stub_claim_packet_response(session)
+    return _claim_packet_download_response(session)
 
 
 @app.get("/api/claim-packet/{session_id}")
 def download_claim_packet(session_id: str, request: Request) -> Response:
     session = owned_session(session_id, request.cookies.get("library_owner"))
-    return _stub_claim_packet_response(session)
+    return _claim_packet_download_response(session)
+
+
+async def _generate_claim_packet_for_session(
+    session: IntakeSession,
+    *,
+    run_adk: bool = False,
+) -> dict[str, Any]:
+    """Ensure non-book scan, validation, ADK assessment, and ClaimPacket assembly."""
+    sm = _ensure_sweep_manager(session)
+    frames = sm.sweep_frames or session.frames or session.frame_sampler.stored_frames
+    if frames and sm.non_book_frames_scanned == 0:
+        session_client = _client(session) if _has_api_key(session) else None
+        nb_res = await _call_pipeline_fn(
+            scan_frames_for_non_books,
+            frames,
+            session.non_book_tracker,
+            model_id=session.flash_model,
+            client=session_client,
+        )
+        sm.non_book_frames_scanned = int(nb_res.get("frames_scanned", 0))
+
+    transcript_text = "\n".join(
+        f"{t.get('speaker')}: {t.get('text')}" for t in session.transcript[-30:]
+    )
+    packet = await run_adk_claim_workflow(
+        session.book_tracker,
+        session.non_book_tracker,
+        session.room_measurements,
+        sm.stats,
+        session_id=session.session_id,
+        model_id=session.workflow_model or session.flash_model,
+        live_model=session.live_model,
+        non_book_frames_scanned=sm.non_book_frames_scanned,
+        transcript_text=transcript_text,
+        run_llm=run_adk and _has_api_key(session) and bool(transcript_text),
+    )
+    voice_summary = generate_voice_summary(packet)
+    sm._claim_packet = packet
+    sm._voice_summary = voice_summary
+    session.packet_ready = True
+    session.last_workflow = {**(session.last_workflow or {}), "claim_packet": packet}
+    _sync_session_inventory(session)
+    session.revision += 1
+    return {
+        "status": "complete",
+        "claim_id": packet["claim_id"],
+        "total_books": packet["summary"]["total_books"],
+        "total_non_book_items": packet["summary"]["total_non_book_items"],
+        "total_value": packet["summary"]["total_claim_value_usd"],
+        "validation": packet["validation"],
+        "voice_summary": voice_summary,
+        "packet": packet,
+        "download_url": f"/api/claim-packet/{session.session_id}",
+    }
 
 
 async def _start_sweep_session(
@@ -1333,29 +1413,76 @@ async def _serve_live_websocket(
                         }
                     )
             elif name == "log_non_book_item":
-                category = str(args.get("category") or "other").strip()
+                category = str(args.get("category") or "decorative").strip()
                 description = str(args.get("description") or "").strip()
+                location = str(args.get("location") or args.get("location_description") or "").strip()
+                sub_type = str(args.get("sub_type") or "default").strip()
                 raw_val = args.get("estimated_value")
                 estimated_value = float(raw_val) if raw_val is not None else None
-                item = {
-                    "category": category,
-                    "description": description or "Unspecified item",
-                    "estimated_value": estimated_value,
-                    "source": "verbal",
-                }
-                session.non_book_items.append(item)
+                tracked_item, added = session.non_book_tracker.add_verbal_item(
+                    description=description or "Unspecified item",
+                    category=category,
+                    sub_type=sub_type,
+                    estimated_value=estimated_value,
+                    location_description=location,
+                )
+                _sync_session_inventory(session)
                 session.revision += 1
                 await send(_inventory_payload(session))
                 result = {
-                    "logged": True,
-                    "item": item,
+                    "logged": added,
+                    "item": tracked_item.to_dict(),
                     "non_book_count": len(session.non_book_items),
                 }
             elif name == "generate_claim_packet":
                 session.frame_sampler.stop()
                 session.sweep_active = False
-                logger.info("packet generation not implemented")
-                result = {"status": "not_ready"}
+                existing_packet = sweep_manager.get_claim_packet()
+                if existing_packet:
+                    voice_summary = sweep_manager.get_voice_summary() or generate_voice_summary(existing_packet)
+                    session.packet_ready = True
+                    session.last_workflow = {**(session.last_workflow or {}), "claim_packet": existing_packet}
+                    session.revision += 1
+                    await send(
+                        {
+                            "type": "claim_packet_ready",
+                            "data": {
+                                "packet": existing_packet,
+                                "download_url": f"/api/claim-packet/{session.session_id}",
+                                "voice_summary": voice_summary,
+                            },
+                        }
+                    )
+                    result = {
+                        "status": "complete",
+                        "claim_id": existing_packet["claim_id"],
+                        "total_books": existing_packet["summary"]["total_books"],
+                        "total_non_book_items": existing_packet["summary"]["total_non_book_items"],
+                        "total_value": existing_packet["summary"]["total_claim_value_usd"],
+                        "validation": existing_packet["validation"],
+                        "voice_summary": voice_summary,
+                    }
+                else:
+                    gen = await _generate_claim_packet_for_session(session)
+                    await send(
+                        {
+                            "type": "claim_packet_ready",
+                            "data": {
+                                "packet": gen["packet"],
+                                "download_url": gen["download_url"],
+                                "voice_summary": gen["voice_summary"],
+                            },
+                        }
+                    )
+                    result = {
+                        "status": gen["status"],
+                        "claim_id": gen["claim_id"],
+                        "total_books": gen["total_books"],
+                        "total_non_book_items": gen["total_non_book_items"],
+                        "total_value": gen["total_value"],
+                        "validation": gen["validation"],
+                        "voice_summary": gen["voice_summary"],
+                    }
             else:
                 result = {"error": f"Unknown tool: {name}"}
         except asyncio.CancelledError:
@@ -1493,10 +1620,18 @@ async def _serve_live_websocket(
 
                                 track(asyncio.create_task(_finish_stop_sweep()))
                             elif action == "download_packet":
+                                pkt = sweep_manager.get_claim_packet()
+                                if pkt is None:
+                                    gen = await _generate_claim_packet_for_session(session)
+                                    pkt = gen["packet"]
                                 await send(
                                     {
                                         "type": "claim_packet_ready",
-                                        "url": f"/api/claim-packet/{session.session_id}",
+                                        "data": {
+                                            "packet": pkt,
+                                            "download_url": f"/api/claim-packet/{session.session_id}",
+                                            "voice_summary": sweep_manager.get_voice_summary(),
+                                        },
                                     }
                                 )
                             else:

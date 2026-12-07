@@ -13,6 +13,7 @@ from typing import Any, Awaitable, Callable
 
 from book_tracker import BookTracker
 from measurement import ScaleCalibration, auto_calibrate, estimate_room_surfaces, measure_spines
+from non_book_detector import NonBookTracker, scan_frames_for_non_books
 from ocr_pipeline import identify_books_batch
 from pricing import price_library
 from spine_detection import detect_spines
@@ -111,20 +112,24 @@ class SweepManager:
         book_tracker: BookTracker,
         websocket: Any = None,
         *,
+        non_book_tracker: NonBookTracker | None = None,
         send_fn: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         on_state_sync: Callable[[], None] | None = None,
         flash_model_fn: Callable[[], str] | None = None,
         client_fn: Callable[[], Any] | None = None,
         shelf_brand_fn: Callable[[], str | None] | None = None,
+        session_id: str | None = None,
         max_stored_frames: int = 180,
     ):
         self.book_tracker = book_tracker
+        self.non_book_tracker = non_book_tracker or NonBookTracker()
         self.websocket = websocket
         self._send_fn = send_fn
         self._on_state_sync = on_state_sync
         self._flash_model_fn = flash_model_fn
         self._client_fn = client_fn
         self._shelf_brand_fn = shelf_brand_fn
+        self._session_id = session_id
         self.max_stored_frames = max_stored_frames
 
         self.stats = SweepStats()
@@ -133,6 +138,9 @@ class SweepManager:
         self.pricing_result: dict[str, Any] = {}
         self.sweep_frames: list[bytes] = []
         self.calibration_frames: list[bytes] = []
+        self.non_book_frames_scanned: int = 0
+        self._claim_packet: dict[str, Any] | None = None
+        self._voice_summary: str | None = None
 
         self._processing_tasks: set[asyncio.Task[Any]] = set()
         self._stats_task: asyncio.Task[Any] | None = None
@@ -419,6 +427,58 @@ class SweepManager:
                         )
 
                 await self._send_pricing_update(pricing_result)
+
+            # Scan sampled sweep frames for non-book shelf items (every 5th frame)
+            if self.sweep_frames:
+                try:
+                    nb_res = await _call_with_optional_model(
+                        scan_frames_for_non_books,
+                        self.sweep_frames,
+                        self.non_book_tracker,
+                        model_id=model_id,
+                        client=client,
+                    )
+                    self.non_book_frames_scanned = int(nb_res.get("frames_scanned", 0))
+                    logger.info("Non-book post-sweep scan: %s", nb_res)
+                except Exception as exc:
+                    logger.warning("Non-book post-sweep scan skipped due to error: %s", exc)
+                    self.stats.errors.append(f"Non-book scan: {exc}")
+
+            # Validate & assemble claim packet
+            from claim_packet import generate_claim_packet, generate_voice_summary, validate_inventory
+
+            issues = validate_inventory(
+                self.book_tracker,
+                self.non_book_tracker,
+                self.room_measurements,
+                self.stats,
+            )
+            self._claim_packet = generate_claim_packet(
+                book_tracker=self.book_tracker,
+                non_book_tracker=self.non_book_tracker,
+                room_measurements=self.room_measurements,
+                sweep_stats=self.stats,
+                validation_issues=issues,
+                session_id=self._session_id,
+                flash_model=model_id,
+                non_book_frames_scanned=self.non_book_frames_scanned,
+            )
+            self._voice_summary = generate_voice_summary(self._claim_packet)
+            self._sync()
+            await self._emit(
+                {
+                    "type": "claim_packet_ready",
+                    "data": {
+                        "packet": self._claim_packet,
+                        "download_url": (
+                            f"/api/claim-packet/{self._session_id}"
+                            if self._session_id
+                            else ""
+                        ),
+                        "voice_summary": self._voice_summary,
+                    },
+                }
+            )
         except Exception as exc:
             logger.exception("Post-sweep processing error")
             self.stats.errors.append(f"Post-sweep: {exc}")
@@ -469,6 +529,12 @@ class SweepManager:
     async def _send_pricing_update(self, pricing_result: dict[str, Any]) -> None:
         await self._emit({"type": "pricing_update", "data": pricing_result})
 
+    def get_claim_packet(self) -> dict[str, Any] | None:
+        return self._claim_packet
+
+    def get_voice_summary(self) -> str | None:
+        return self._voice_summary
+
     async def _send_sweep_complete(self) -> None:
         inventory = self.book_tracker.get_inventory()
         priced = [b for b in inventory if b.replacement_value is not None]
@@ -480,19 +546,49 @@ class SweepManager:
                 "price": top.replacement_value,
                 "source": top.price_source,
             }
+        packet = self._claim_packet or {}
+        packet_summary = packet.get("summary") or {}
+        packet_validation = packet.get("validation") or {}
+        total_claim_val = float(
+            packet_summary.get("total_claim_value_usd", self.stats.total_value)
+        )
         await self._emit(
             {
                 "type": "sweep_complete",
                 "data": {
-                    "total_books": len(inventory),
+                    "claim_id": packet.get("claim_id"),
+                    "total_books": packet_summary.get("total_books", len(inventory)),
                     "books_priced": self.stats.books_priced,
                     "books_api_priced": self.stats.books_api_priced,
                     "books_estimated": self.stats.books_estimated,
-                    "total_value": round(self.stats.total_value, 2),
-                    "floor_area_m2": self.stats.room_floor_area_m2,
-                    "wall_area_m2": self.stats.room_wall_area_m2,
+                    "total_book_value_usd": packet_summary.get(
+                        "total_book_value_usd", round(self.stats.total_value, 2)
+                    ),
+                    "total_non_book_items": packet_summary.get(
+                        "total_non_book_items", len(self.non_book_tracker.get_items())
+                    ),
+                    "total_non_book_value_usd": packet_summary.get(
+                        "total_non_book_value_usd",
+                        self.non_book_tracker.get_total_value(),
+                    ),
+                    "total_value": round(total_claim_val, 2),
+                    "floor_area_m2": packet_summary.get(
+                        "floor_area_m2", self.stats.room_floor_area_m2
+                    ),
+                    "wall_area_m2": packet_summary.get(
+                        "wall_area_m2", self.stats.room_wall_area_m2
+                    ),
                     "elapsed_seconds": round(self.stats.elapsed_seconds, 1),
                     "most_expensive": most_expensive,
+                    "voice_summary": self._voice_summary,
+                    "validation_errors": packet_validation.get("errors", 0),
+                    "validation_warnings": packet_validation.get("warnings", 0),
+                    "packet_ready": self._claim_packet is not None,
+                    "download_url": (
+                        f"/api/claim-packet/{self._session_id}"
+                        if self._session_id
+                        else ""
+                    ),
                     "stats": self.stats.to_dict(),
                 },
             }

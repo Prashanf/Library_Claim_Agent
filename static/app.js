@@ -31,10 +31,13 @@ const mobileInventoryBtn = document.querySelector("#mobileInventoryBtn");
 const mobileBookCountEl = document.querySelector("#mobileBookCount");
 const closeMobileInventoryBtn = document.querySelector("#closeMobileInventoryBtn");
 const sweepCompleteCardEl = document.querySelector("#sweepCompleteCard");
+const completeValidationPillEl = document.querySelector("#completeValidationPill");
 const completeBookCountEl = document.querySelector("#completeBookCount");
 const completeTotalValueEl = document.querySelector("#completeTotalValue");
 const completeFloorAreaEl = document.querySelector("#completeFloorArea");
 const completeMetaTextEl = document.querySelector("#completeMetaText");
+const completeVoiceSummaryEl = document.querySelector("#completeVoiceSummary");
+const summaryDownloadBtn = document.querySelector("#summaryDownloadBtn");
 const modelLabelEl = document.querySelector("#modelLabel");
 const processingIndicatorEl = document.querySelector("#processingIndicator");
 const micButton = document.querySelector("#micButton");
@@ -106,6 +109,7 @@ let state = {
   sweep_active: false,
   sweep_stats: { phase: "idle", elapsed_seconds: 0 },
   sweep_complete_data: null,
+  latest_packet: null,
   packet_ready: false,
   live_model: "gemini-3.8-live",
   flash_model: "gemini-3.8-flash",
@@ -318,10 +322,38 @@ function renderSweepControls() {
         if (completeData.books_api_priced || completeData.books_estimated) {
           parts.push(`${completeData.books_api_priced || 0} API priced · ${completeData.books_estimated || 0} estimated`);
         }
+        if (completeData.total_non_book_items > 0) {
+          parts.push(`${completeData.total_non_book_items} non-book (${formatMoney(completeData.total_non_book_value_usd || 0)})`);
+        }
         if (completeData.most_expensive?.title) {
           parts.push(`Top: ${completeData.most_expensive.title} (${formatMoney(completeData.most_expensive.price)})`);
         }
         completeMetaTextEl.textContent = parts.join(" · ");
+      }
+      if (completeValidationPillEl) {
+        const errs = Number(completeData.validation_errors || 0);
+        const warns = Number(completeData.validation_warnings || 0);
+        if (errs > 0) {
+          completeValidationPillEl.textContent = `${errs} error${errs > 1 ? "s" : ""}`;
+          completeValidationPillEl.className = "status-pill danger";
+        } else if (warns > 0) {
+          completeValidationPillEl.textContent = `${warns} note${warns > 1 ? "s" : ""}`;
+          completeValidationPillEl.className = "status-pill warning";
+        } else {
+          completeValidationPillEl.textContent = "Validated";
+          completeValidationPillEl.className = "status-pill";
+        }
+      }
+      if (completeVoiceSummaryEl) {
+        if (completeData.voice_summary) {
+          completeVoiceSummaryEl.hidden = false;
+          completeVoiceSummaryEl.textContent = completeData.voice_summary;
+        } else {
+          completeVoiceSummaryEl.hidden = true;
+        }
+      }
+      if (summaryDownloadBtn) {
+        summaryDownloadBtn.hidden = !state.packet_ready && !state.latest_packet;
       }
     } else {
       sweepCompleteCardEl.hidden = true;
@@ -501,11 +533,13 @@ function renderNonBooks() {
   nonBookListEl.innerHTML = items
     .map((item) => {
       const est = item.estimated_value != null ? formatMoney(item.estimated_value) : "Est. pending";
+      const loc = item.location_description ? ` · ${escapeHtml(item.location_description)}` : "";
+      const sub = item.sub_type && item.sub_type !== "default" ? ` (${escapeHtml(item.sub_type.replaceAll("_", " "))})` : "";
       return `
         <li class="inventory-item">
           <div class="item-main">
             <span class="item-title">${escapeHtml(item.description || item.category)}</span>
-            <span class="item-sub">${escapeHtml(item.category || "other")} · ${escapeHtml(item.source || "verbal")}</span>
+            <span class="item-sub"><span class="nonbook-category-badge">${escapeHtml(item.category || "decorative")}${sub}</span> · ${escapeHtml(item.source || "verbal")}${loc}</span>
           </div>
           <span class="item-price">${escapeHtml(est)}</span>
         </li>`;
@@ -741,7 +775,24 @@ function connectLive() {
           sweep_active: false,
           sweep_stats: data.stats || { ...(state.sweep_stats || {}), phase: "complete" },
           sweep_complete_data: data,
+          packet_ready: data.packet_ready !== undefined ? Boolean(data.packet_ready) : state.packet_ready,
           total_value: data.total_value ?? state.total_value,
+        });
+      } else if (message.type === "claim_packet_ready") {
+        const data = message.data || {};
+        const packet = data.packet || state.latest_packet;
+        showToast("Claim packet ready to download");
+        setState({
+          latest_packet: packet || null,
+          claim_packet: packet || state.claim_packet,
+          packet_ready: true,
+          sweep_complete_data: state.sweep_complete_data
+            ? {
+                ...state.sweep_complete_data,
+                voice_summary: data.voice_summary || state.sweep_complete_data.voice_summary,
+                packet_ready: true,
+              }
+            : state.sweep_complete_data,
         });
       } else if (message.type === "pricing_update") {
         const data = message.data || {};
@@ -1155,6 +1206,7 @@ newSweepButton.addEventListener("click", () => {
   stopLocalSweepTimer(0);
   setMobileInventoryOpen(false);
   state.sweep_complete_data = null;
+  state.latest_packet = null;
   state.sweep_stats = { phase: "idle", elapsed_seconds: 0 };
   createSession(false);
 });
@@ -1178,10 +1230,27 @@ modelOverrideForm?.addEventListener("submit", (event) => {
   event.preventDefault();
   applyManualModelOverride();
 });
-downloadPacketBtn.addEventListener("click", () => {
+function triggerPacketDownload() {
+  const pkt = state.latest_packet || (state.claim_packet?.claim_id ? state.claim_packet : null);
+  if (pkt) {
+    const blob = new Blob([JSON.stringify(pkt, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    const cid = String(pkt.claim_id || sessionId || "packet").slice(0, 8);
+    a.download = `claim_packet_${cid}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    return;
+  }
   if (!sessionId) return;
   window.location.assign(`${API_ORIGIN}/api/claim-packet/${encodeURIComponent(sessionId)}`);
-});
+}
+
+downloadPacketBtn.addEventListener("click", triggerPacketDownload);
+summaryDownloadBtn?.addEventListener("click", triggerPacketDownload);
 window.addEventListener("pagehide", disconnectLive);
 
 textForm.addEventListener("submit", (event) => {

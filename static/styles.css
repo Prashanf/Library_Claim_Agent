@@ -1210,3 +1210,28 @@ input {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
+
+.summary-voice-text {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.summary-download-btn {
+  width: 100%;
+  margin-top: 10px;
+  justify-content: center;
+}
+
+.nonbook-category-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(92, 184, 255, 0.14);
+  color: var(--accent);
+  font-weight: 500;
+}

@@ -178,7 +178,7 @@
           <section id="sweepCompleteCard" class="card sweep-complete-card" hidden>
             <div class="card-head">
               <h2 class="card-title">Sweep Complete</h2>
-              <span class="status-pill">Ready</span>
+              <span id="completeValidationPill" class="status-pill">Validated</span>
             </div>
             <div class="complete-stats-grid">
               <div class="metric-box">
@@ -195,6 +195,10 @@
               </div>
             </div>
             <p id="completeMetaText" class="card-hint"></p>
+            <p id="completeVoiceSummary" class="summary-voice-text" hidden></p>
+            <button id="summaryDownloadBtn" class="primary-button summary-download-btn" type="button" hidden>
+              Download Claim Packet (.json)
+            </button>
           </section>
 
           <section class="card summary-card">

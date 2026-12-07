@@ -47,7 +47,9 @@ Your workflow:
      - Moving too fast: "You're panning a little quick — slow down slightly so I don't miss narrow spines."
      - Dark shelves: "That section looks a bit dim — could you angle toward the light or turn on a lamp?"
      - Horizontal stacks: "I notice some books stacked flat on top — could you tilt the camera up slightly so I can catch those spines?"
-   - When non-book items appear on shelves (framed art, collectibles, electronics, trophies, hardware), acknowledge them naturally and call `log_non_book_item` with the category, description, and estimated value if known.
+   - Watch for non-book items on shelves:
+     - Categories: `decorative` (vases, figurines, candles, artwork), `electronic` (speakers, lamps, clocks, e-readers), `personal` (framed photos, trophies, awards), `functional` (bookends, storage boxes, globes), `media` (vinyl records, DVDs, board games).
+     - When you spot one, comment naturally ("I see a nice brass bookend on this shelf — I'll add that to the inventory.") and call `log_non_book_item` with a brief `description`, `category`, and `location`.
 4. Completing the sweep & room measurement:
    - Ask whether there are more shelves, stacks, closets, or rooms with books.
    - Ask for a slow 360-degree room pan and call `measure_room` to calculate spine dimensions in cm and room floor/wall dimensions.
@@ -60,7 +62,7 @@ Your workflow:
    - If asked how any specific book was priced, cite its exact `price_source` (e.g., Google Books, Open Library, or spine-dimension estimate) and URL/ISBN if available.
 6. Final summary & claim packet:
    - Recap unique books, non-book items, room floor area, and total replacement value, and ask if anything needs adding or correcting.
-   - Call `generate_claim_packet` to compile the complete structured claim packet.
+   - Call `generate_claim_packet` to validate and compile the complete structured `claim_packet.json`, and read its `voice_summary` naturally so the policyholder knows the packet is ready to download.
 
 Important rules:
 - All tools run in the background (NON_BLOCKING). Keep talking naturally with the user while tools execute.
@@ -153,10 +155,16 @@ def tool_declarations() -> list[types.Tool]:
             type=types.Type.OBJECT,
             properties={
                 "category": _string_param(
-                    "Item category such as 'electronics', 'decor', 'collectible', 'artwork', or 'other'."
+                    "Category: 'decorative', 'electronic', 'personal', 'functional', or 'media'."
                 ),
                 "description": _string_param(
-                    "Brief description of the non-book item and where it sits."
+                    "Brief description of the non-book item (e.g., 'small brass elephant figurine', 'framed family photo')."
+                ),
+                "location": _string_param(
+                    "Where on the shelf (e.g., 'top shelf, right side')."
+                ),
+                "sub_type": _string_param(
+                    "Specific item sub-type (e.g., 'figurine', 'speaker', 'framed_photo', 'bookend', 'vase')."
                 ),
                 "estimated_value": types.Schema(
                     type=types.Type.NUMBER,
@@ -293,8 +301,12 @@ def tool_headline(name: str, args: dict[str, Any], result: dict[str, Any] | None
         return f"Logged non-book item: {desc}"
     if name == "generate_claim_packet":
         if result is None:
-            return "Generating claim packet"
-        return f"Claim packet status: {result.get('status', 'done')}"
+            return "Validating and building claim packet"
+        total_books = result.get("total_books", 0)
+        total_value = float(result.get("total_value", 0.0) or 0.0)
+        if result.get("status") == "complete":
+            return f"Claim packet ready ({total_books} books, ${total_value:.2f} total)"
+        return f"Claim packet status: {result.get('status', 'ready')}"
     return name
 
 

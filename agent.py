@@ -529,8 +529,96 @@ __all__ = [
     "build_initial_workflow_state",
     "create_workflow",
     "root_agent",
+    "run_adk_claim_workflow",
     "run_claim_workflow",
     "validate_inventory_data",
     "validate_measurements_data",
     "validate_prices_data",
 ]
+
+
+async def run_adk_claim_workflow(
+    book_tracker: Any,
+    non_book_tracker: Any,
+    room_measurements: dict[str, Any] | None,
+    sweep_stats: Any,
+    *,
+    session_id: str | None = None,
+    model_id: str | None = None,
+    live_model: str | None = None,
+    non_book_frames_scanned: int | None = None,
+    transcript_text: str = "",
+    run_llm: bool = False,
+) -> dict[str, Any]:
+    """Run ADK validation workflow (optional quality check) and assemble final ClaimPacket."""
+    from claim_packet import generate_claim_packet, validate_inventory
+
+    room_dict = dict(room_measurements or {})
+    issues = validate_inventory(book_tracker, non_book_tracker, room_dict, sweep_stats)
+    error_messages = [i.message for i in issues if i.severity in ("error", "warning")]
+    has_errors = any(i.severity == "error" for i in issues)
+
+    assessment: dict[str, Any] = {
+        "approved": not has_errors,
+        "quality_score": 0.4 if has_errors else (0.75 if error_messages else 0.95),
+        "issues": error_messages,
+        "mode": "deterministic",
+    }
+
+    if run_llm:
+        try:
+            detected_books = book_tracker.to_session_dicts()
+            non_book_items = non_book_tracker.to_session_dicts()
+            summary_prompt = json.dumps(
+                {
+                    "total_books": len(detected_books),
+                    "books_sample": detected_books[:20],
+                    "non_book_items": non_book_items[:20],
+                    "room": room_dict,
+                    "stats": sweep_stats.to_dict(),
+                },
+                indent=2,
+            )
+            wf_result = await run_claim_workflow(
+                transcript_text or f"Verify finalized library sweep summary:\n{summary_prompt}",
+                session_id=session_id,
+                model_id=model_id,
+                detected_books=detected_books,
+                non_book_items=non_book_items,
+                room_measurements=room_dict,
+            )
+            inv_v = wf_result.get("inventory_validation") or {}
+            price_v = wf_result.get("price_validation") or {}
+            meas_v = wf_result.get("measurement_validation") or {}
+            adk_warnings = (
+                list(inv_v.get("warnings") or [])
+                + list(price_v.get("warnings") or [])
+                + list(meas_v.get("warnings") or [])
+            )
+            adk_valid = bool(
+                inv_v.get("valid", True)
+                and price_v.get("valid", True)
+                and meas_v.get("valid", True)
+            )
+            assessment = {
+                "approved": (not has_errors) and adk_valid,
+                "quality_score": 0.85 if (not has_errors and adk_valid) else 0.6,
+                "issues": list(dict.fromkeys(error_messages + adk_warnings)),
+                "mode": "adk_sequential",
+            }
+        except Exception as exc:
+            assessment["adk_fallback_reason"] = str(exc)
+
+    packet = generate_claim_packet(
+        book_tracker=book_tracker,
+        non_book_tracker=non_book_tracker,
+        room_measurements=room_dict,
+        sweep_stats=sweep_stats,
+        validation_issues=issues,
+        session_id=session_id,
+        live_model=live_model,
+        flash_model=model_id,
+        non_book_frames_scanned=non_book_frames_scanned,
+    )
+    packet["metadata"]["workflow_assessment"] = assessment
+    return packet
