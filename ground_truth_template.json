@@ -1,0 +1,69 @@
+{
+  "_instructions": "Fill this in BY HAND before running the agent. Every field here is measured/counted/read by a human, not by the system.",
+  "location": {
+    "description": "",
+    "date": "",
+    "measured_by": ""
+  },
+  "room": {
+    "length_m": 0,
+    "width_m": 0,
+    "height_m": 0,
+    "floor_area_m2": 0,
+    "wall_area_m2": 0,
+    "shape_notes": "",
+    "measurement_tool": "tape measure"
+  },
+  "books": {
+    "total_count": 0,
+    "shelving_units": 0,
+    "legible_spines": 0,
+    "illegible_spines": 0,
+    "titles": [
+      {
+        "title": "",
+        "author": "",
+        "shelf": "",
+        "position": 0,
+        "spine_height_cm": null,
+        "spine_thickness_cm": null,
+        "hand_checked_price": null,
+        "price_source": "",
+        "price_url": "",
+        "notes": ""
+      }
+    ],
+    "_note_titles": "List ALL legible spines. Mark measured spines (20 required) with height+thickness. Mark price-checked books (15 required) with price+source."
+  },
+  "non_book_items": [
+    {
+      "description": "",
+      "category": "",
+      "brand_model": "",
+      "notes": ""
+    }
+  ],
+  "spine_measurements": {
+    "_note": "20 spines measured with ruler/tape. Record the book title and measured dimensions.",
+    "sample": [
+      {
+        "title": "",
+        "height_cm": 0,
+        "thickness_cm": 0
+      }
+    ]
+  },
+  "price_checks": {
+    "_note": "15 books priced by hand from the same source type the system uses.",
+    "sample": [
+      {
+        "title": "",
+        "price": 0,
+        "currency": "",
+        "source": "",
+        "url": "",
+        "condition": ""
+      }
+    ]
+  }
+}
