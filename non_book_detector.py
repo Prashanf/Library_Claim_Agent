@@ -14,10 +14,12 @@ from typing import Any
 from google import genai
 from google.genai import types
 
+from api_keys import DEFAULT_FALLBACK_FLASH_MODELS, generate_with_fallback, get_rotating_client
+
 logger = logging.getLogger(__name__)
 
 FLASH_MODEL_ID = os.getenv("LIBRARY_FLASH_MODEL", "gemini-3.8-flash")
-FALLBACK_FLASH_MODELS = ("gemini-3.6-flash", "gemini-3.5-flash-lite")
+FALLBACK_FLASH_MODELS = DEFAULT_FALLBACK_FLASH_MODELS
 
 _CLIENT: genai.Client | None = None
 
@@ -106,12 +108,8 @@ Return ONLY the JSON array.
 
 
 def _get_client() -> genai.Client:
-    global _CLIENT
-    if _CLIENT is None:
-        if os.getenv("GEMINI_API_KEY") and not os.getenv("GOOGLE_API_KEY"):
-            os.environ["GOOGLE_API_KEY"] = os.environ["GEMINI_API_KEY"]
-        _CLIENT = genai.Client(http_options=types.HttpOptions(timeout=15_000))
-    return _CLIENT
+    client, _ = get_rotating_client(timeout_ms=15_000)
+    return client
 
 
 def _candidate_models(primary_override: str | None = None) -> list[str]:
@@ -323,7 +321,6 @@ async def detect_non_book_items(
     if not frame_bytes:
         return []
 
-    active_client = client or _get_client()
     models_to_try = (
         [model_id or os.getenv("LIBRARY_FLASH_MODEL", FLASH_MODEL_ID)]
         if client is not None and model_id is None
@@ -335,45 +332,31 @@ async def detect_non_book_items(
     ]
     config = types.GenerateContentConfig(response_mime_type="application/json")
 
-    for candidate_model in models_to_try:
-        try:
-            response = await asyncio.wait_for(
-                active_client.aio.models.generate_content(
-                    model=candidate_model,
-                    contents=contents,
-                    config=config,
-                ),
-                timeout=15.0,
-            )
-            items = parse_non_book_json(response.text or "", frame_index=frame_index)
-            logger.info(
-                "Frame %d (%s): detected %d non-book item(s)",
-                frame_index,
-                candidate_model,
-                len(items),
-            )
-            return items
-        except Exception as exc:
-            err_text = str(exc)
-            retryable = any(
-                code in err_text
-                for code in ("503", "504", "404", "DEADLINE_EXCEEDED", "UNAVAILABLE")
-            )
-            if retryable and candidate_model != models_to_try[-1]:
-                logger.warning(
-                    "Non-book detection model %s unavailable (%s); trying fallback",
-                    candidate_model,
-                    type(exc).__name__,
-                )
-                continue
-            logger.warning(
-                "Non-book detection failed on frame %d with %s: %s",
-                frame_index,
-                candidate_model,
-                exc,
-            )
-            return []
-    return []
+    try:
+        raw_text, used_model = await generate_with_fallback(
+            models_to_try,
+            contents,
+            config,
+            explicit_client=client,
+            timeout_ms=15_000,
+            request_timeout_s=15.0,
+            op_name="Non-book detection",
+        )
+        items = parse_non_book_json(raw_text, frame_index=frame_index)
+        logger.info(
+            "Frame %d (%s): detected %d non-book item(s)",
+            frame_index,
+            used_model,
+            len(items),
+        )
+        return items
+    except Exception as exc:
+        logger.warning(
+            "Non-book detection failed on frame %d: %s",
+            frame_index,
+            exc,
+        )
+        return []
 
 
 async def scan_frames_for_non_books(

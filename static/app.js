@@ -1094,20 +1094,41 @@ function playPcm24(base64) {
 }
 
 async function runModelProbe(apiKeyValue = "", { silent = false } = {}) {
-  if (!sessionId) return;
+  if (!sessionId) {
+    await createSession(false);
+    if (!sessionId) return;
+  }
   probeModelsBtn.disabled = true;
   if (!silent) {
     probeStatusText.textContent = "Testing Live and Flash models...";
   }
   try {
-    const payload = await api(`/api/sessions/${encodeURIComponent(sessionId)}/probe`, {
-      method: "POST",
-      body: JSON.stringify({
-        api_key: apiKeyValue.trim() || null,
-        probe_flash: true,
-        probe_live: true,
-      }),
-    });
+    let payload;
+    try {
+      payload = await api(`/api/sessions/${encodeURIComponent(sessionId)}/probe`, {
+        method: "POST",
+        body: JSON.stringify({
+          api_key: apiKeyValue.trim() || null,
+          probe_flash: true,
+          probe_live: true,
+        }),
+      });
+    } catch (firstError) {
+      if (/not found|expired|404|410/i.test(firstError.message || "")) {
+        await createSession(false);
+        if (!sessionId) throw firstError;
+        payload = await api(`/api/sessions/${encodeURIComponent(sessionId)}/probe`, {
+          method: "POST",
+          body: JSON.stringify({
+            api_key: apiKeyValue.trim() || null,
+            probe_flash: true,
+            probe_live: true,
+          }),
+        });
+      } else {
+        throw firstError;
+      }
+    }
     setState(payload.state || {});
     setStatus(payload.has_api_key ? "Ready" : "API key required", payload.has_api_key ? "" : "danger");
     const workingFlash = payload.probe?.working_flash?.length || 0;

@@ -205,6 +205,10 @@ def build_live_config(
 
     return types.LiveConnectConfig(
         response_modalities=["AUDIO"],
+        http_options=types.HttpOptions(
+            api_version="v1beta",
+            base_url="https://generativelanguage.googleapis.com",
+        ),
         history_config=(
             types.HistoryConfig(initial_history_in_client_content=True)
             if seed_history

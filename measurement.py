@@ -14,10 +14,12 @@ from typing import Any
 from google import genai
 from google.genai import types
 
+from api_keys import DEFAULT_FALLBACK_FLASH_MODELS, generate_with_fallback, get_rotating_client
+
 logger = logging.getLogger(__name__)
 
 FLASH_MODEL_ID = os.getenv("LIBRARY_FLASH_MODEL", "gemini-3.8-flash")
-FALLBACK_FLASH_MODELS = ("gemini-3.6-flash", "gemini-3.5-flash-lite")
+FALLBACK_FLASH_MODELS = DEFAULT_FALLBACK_FLASH_MODELS
 
 # Known reference object dimensions in cm
 REFERENCE_OBJECTS: dict[str, dict[str, float]] = {
@@ -65,12 +67,8 @@ _CLIENT: genai.Client | None = None
 
 
 def _get_client() -> genai.Client:
-    global _CLIENT
-    if _CLIENT is None:
-        if os.getenv("GEMINI_API_KEY") and not os.getenv("GOOGLE_API_KEY"):
-            os.environ["GOOGLE_API_KEY"] = os.environ["GEMINI_API_KEY"]
-        _CLIENT = genai.Client(http_options=types.HttpOptions(timeout=25_000))
-    return _CLIENT
+    client, _ = get_rotating_client(timeout_ms=25_000)
+    return client
 
 
 def _candidate_models(primary_override: str | None = None) -> list[str]:
@@ -139,7 +137,6 @@ async def _analyze_image_json(
 ) -> dict[str, Any] | None:
     if not frame_bytes:
         return None
-    active_client = client or _get_client()
     models_to_try = (
         [model_id or os.getenv("LIBRARY_FLASH_MODEL", FLASH_MODEL_ID)]
         if client is not None and model_id is None
@@ -151,30 +148,19 @@ async def _analyze_image_json(
     ]
     config = types.GenerateContentConfig(response_mime_type="application/json")
 
-    for candidate_model in models_to_try:
-        try:
-            response = await active_client.aio.models.generate_content(
-                model=candidate_model,
-                contents=contents,
-                config=config,
-            )
-            return _parse_json_object(response.text or "")
-        except Exception as exc:
-            err_text = str(exc)
-            retryable = any(
-                code in err_text
-                for code in ("503", "504", "404", "DEADLINE_EXCEEDED", "UNAVAILABLE")
-            )
-            if retryable and candidate_model != models_to_try[-1]:
-                logger.warning(
-                    "Measurement model %s unavailable (%s); trying fallback",
-                    candidate_model,
-                    type(exc).__name__,
-                )
-                continue
-            logger.exception("Measurement Gemini call failed with %s", candidate_model)
-            return None
-    return None
+    try:
+        raw_text, _ = await generate_with_fallback(
+            models_to_try,
+            contents,
+            config,
+            explicit_client=client,
+            timeout_ms=25_000,
+            op_name="Measurement",
+        )
+        return _parse_json_object(raw_text)
+    except Exception:
+        logger.exception("Measurement Gemini call failed")
+        return None
 
 
 @dataclass

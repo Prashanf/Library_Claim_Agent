@@ -53,6 +53,10 @@ def _cors_origins() -> list[str]:
 _load_dotenv()
 
 from agent import MODEL, build_initial_workflow_state, run_adk_claim_workflow  # noqa: E402
+from api_keys import (  # noqa: E402
+    get_rotating_client,
+    has_configured_api_key,
+)
 from book_tracker import BookTracker  # noqa: E402
 from claim_packet import generate_voice_summary  # noqa: E402
 from frame_sampler import FrameSampler  # noqa: E402
@@ -181,11 +185,10 @@ sessions: dict[str, IntakeSession] = {}
 def _has_api_key(session: IntakeSession | None = None) -> bool:
     if session is not None and session.api_key:
         return True
-    return bool(os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"))
+    return has_configured_api_key()
 
 
 def _client(session: IntakeSession | None = None):
-    global GENAI_CLIENT
     if not _has_api_key(session):
         raise HTTPException(
             status_code=503,
@@ -211,11 +214,15 @@ def _client(session: IntakeSession | None = None):
             )
         return session._session_client
 
-    if os.getenv("GEMINI_API_KEY") and not os.getenv("GOOGLE_API_KEY"):
-        os.environ["GOOGLE_API_KEY"] = os.environ["GEMINI_API_KEY"]
-    if GENAI_CLIENT is None:
-        GENAI_CLIENT = genai.Client(http_options=types.HttpOptions(timeout=25_000))
-    return GENAI_CLIENT
+    client, _ = get_rotating_client(timeout_ms=25_000)
+    return client
+
+
+def _pipeline_client(session: IntakeSession | None = None):
+    """Use session's user-entered client if set, else None to rotate .env keys."""
+    if session is not None and session.api_key:
+        return _client(session)
+    return None
 
 
 async def _call_pipeline_fn(fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -277,7 +284,7 @@ def _ensure_sweep_manager(
             send_fn=send_fn,
             on_state_sync=_sync_cb,
             flash_model_fn=lambda: session.flash_model,
-            client_fn=lambda: _client(session) if _has_api_key(session) else None,
+            client_fn=lambda: _pipeline_client(session),
             shelf_brand_fn=lambda: session.shelf_brand,
             session_id=session.session_id,
             max_stored_frames=MAX_CAPTURED_FRAMES,
@@ -433,7 +440,7 @@ async def _calibrate_scale(
             "message": "No camera frame available yet. Ask the user to turn on the camera and show the reference object.",
         }
 
-    session_client = _client(session) if _has_api_key(session) else None
+    session_client = _pipeline_client(session)
     normalized_method = (method or "credit_card").strip().lower()
 
     if normalized_method == "shelf_brand" or shelf_brand:
@@ -492,7 +499,7 @@ async def _measure_room(
     if session.last_frame is not None and (not frames or frames[-1] != session.last_frame):
         frames.append(session.last_frame)
 
-    session_client = _client(session) if _has_api_key(session) else None
+    session_client = _pipeline_client(session)
 
     if session.calibration is None:
         session.calibration = await _call_pipeline_fn(
@@ -611,7 +618,7 @@ async def _detect_books_in_frame(session: IntakeSession) -> dict[str, Any]:
             session.frame_sampler.stored_frames.pop(0)
         session.frame_sampler.stored_frames.append(frame)
 
-        session_client = _client(session) if _has_api_key(session) else None
+        session_client = _pipeline_client(session)
         spines = await _call_pipeline_fn(
             detect_spines,
             frame,
@@ -903,7 +910,13 @@ async def _probe_live_model(client: Any, model_id: str) -> dict[str, Any]:
 
     started = time.monotonic()
     try:
-        config = types.LiveConnectConfig(response_modalities=["AUDIO"])
+        config = types.LiveConnectConfig(
+            response_modalities=["AUDIO"],
+            http_options=types.HttpOptions(
+                api_version="v1beta",
+                base_url="https://generativelanguage.googleapis.com",
+            ),
+        )
         async with asyncio.timeout(5.0):
             async with client.aio.live.connect(model=model_id, config=config):
                 pass
@@ -1111,7 +1124,7 @@ async def _generate_claim_packet_for_session(
     sm = _ensure_sweep_manager(session)
     frames = sm.sweep_frames or session.frames or session.frame_sampler.stored_frames
     if frames and sm.non_book_frames_scanned == 0:
-        session_client = _client(session) if _has_api_key(session) else None
+        session_client = _pipeline_client(session)
         nb_res = await _call_pipeline_fn(
             scan_frames_for_non_books,
             frames,
@@ -1539,19 +1552,55 @@ async def _serve_live_websocket(
             await send({"type": "error", "message": "A Gemini API key is required. Open Setup & Models to enter one."})
             return
 
-        history = [
-            types.Content(
-                role="user" if turn["speaker"] == "Policyholder" else "model",
-                parts=[types.Part(text=turn["text"])],
-            )
-            for turn in session.transcript
-            if turn["speaker"] in {"Policyholder", "Agent"}
-        ]
+        has_user_turn = any(
+            turn["speaker"] == "Policyholder" for turn in session.transcript
+        )
+        history = (
+            [
+                types.Content(
+                    role="user" if turn["speaker"] == "Policyholder" else "model",
+                    parts=[types.Part(text=turn["text"])],
+                )
+                for turn in session.transcript
+                if turn["speaker"] in {"Policyholder", "Agent"}
+            ]
+            if has_user_turn
+            else []
+        )
         config = build_live_config(
             camera_enabled=session.camera_enabled,
             seed_history=bool(history),
         )
-        async with _client(session).aio.live.connect(model=active_live_model, config=config) as live_session:
+
+        candidate_models = [active_live_model] + [
+            m for m in LIVE_MODEL_CANDIDATES if m != active_live_model
+        ]
+        live_ctx = None
+        live_session = None
+        last_connect_exc: Exception | None = None
+        client_inst = _client(session)
+
+        for candidate in candidate_models:
+            try:
+                ctx = client_inst.aio.live.connect(model=candidate, config=config)
+                live_session = await ctx.__aenter__()
+                live_ctx = ctx
+                active_live_model = candidate
+                session.live_model = candidate
+                break
+            except Exception as exc:
+                last_connect_exc = exc
+                logger.warning(
+                    "Live connect failed for model %s (%s: %s)",
+                    candidate,
+                    type(exc).__name__,
+                    str(exc)[:160],
+                )
+
+        if live_session is None or live_ctx is None:
+            raise last_connect_exc or RuntimeError("Unable to connect to any Gemini Live model.")
+
+        try:
             if history:
                 await live_session.send_client_content(turns=history, turn_complete=True)
             await send(
@@ -1795,6 +1844,9 @@ async def _serve_live_websocket(
                 )
             for task in done:
                 task.result()
+        finally:
+            with contextlib.suppress(Exception):
+                await live_ctx.__aexit__(None, None, None)
     except WebSocketDisconnect:
         pass
     except Exception:
