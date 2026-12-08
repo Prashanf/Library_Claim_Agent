@@ -144,6 +144,8 @@ class SweepManager:
 
         self.stats = SweepStats()
         self.calibration: ScaleCalibration | None = None
+        self.room_calibration: ScaleCalibration | None = None
+        self.room_anchor_frames: list[bytes] = []
         self.room_measurements: dict[str, Any] = {}
         self.pricing_result: dict[str, Any] = {}
         self.sweep_frames: list[bytes] = []
@@ -361,11 +363,16 @@ class SweepManager:
             else:
                 books_measured = 0
 
-            if self.calibration is not None:
+            room_cal = self.room_calibration or self.calibration
+            if room_cal is not None:
+                anchor_list = self.room_anchor_frames[-3:]
+                room_frames = anchor_list + [
+                    frame for frame in recent_frames if frame not in anchor_list
+                ]
                 room_est = await _call_with_optional_model(
                     estimate_room_surfaces,
-                    recent_frames,
-                    self.calibration,
+                    room_frames[-10:],
+                    room_cal,
                     model_id=model_id,
                     client=client,
                 )
@@ -382,16 +389,17 @@ class SweepManager:
                 self.stats.room_floor_area_m2 = room_est.floor_area_m2
                 self.stats.room_wall_area_m2 = room_est.wall_area_m2
                 self.stats.room_ceiling_height_m = room_est.ceiling_height_m
+                reported_cal = self.calibration or room_cal
 
                 await self._emit(
                     {
                         "type": "measurement_update",
                         "data": {
                             "calibration": {
-                                "method": self.calibration.method,
-                                "pixels_per_cm": self.calibration.pixels_per_cm,
-                                "confidence": self.calibration.confidence,
-                                "reference_description": self.calibration.reference_description,
+                                "method": reported_cal.method,
+                                "pixels_per_cm": reported_cal.pixels_per_cm,
+                                "confidence": reported_cal.confidence,
+                                "reference_description": reported_cal.reference_description,
                             },
                             "room": self.room_measurements,
                             "books_measured": books_measured,

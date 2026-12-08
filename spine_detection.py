@@ -22,7 +22,12 @@ from typing import Any
 from google import genai
 from google.genai import types
 
-from api_keys import DEFAULT_FALLBACK_FLASH_MODELS, generate_with_fallback, get_rotating_client
+from api_keys import (
+    DEFAULT_FALLBACK_FLASH_MODELS,
+    generate_with_fallback,
+    get_rotating_client,
+    is_retryable_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +51,7 @@ Rules:
 - For spines where text is hard to read, still include them with your best guess and lower confidence
 - Do NOT merge multiple spines into one entry
 - Do NOT skip thin spines
+- IGNORE non-book calibration items held in front of the shelf (credit/debit cards, IDs, banknotes, rulers, measuring tapes, shelf stickers) — ONLY return physical books
 
 Return ONLY a JSON array, no other text. Example:
 [{"raw_text": "THE GREAT GATSBY F. SCOTT FITZGERALD", "bbox": {"x": 120, "y": 50, "width": 35, "height": 400}, "spine_height_px": 400, "spine_width_px": 35, "confidence": 0.9}]
@@ -175,13 +181,21 @@ async def detect_spines(
             config,
             explicit_client=client,
             timeout_ms=25_000,
+            request_timeout_s=28.0,
             op_name="Spine detection",
         )
         spines = parse_spines_json(raw_text, frame_index=frame_index)
         logger.info("Frame %d (%s): detected %d book spine(s)", frame_index, used_model, len(spines))
         return spines
-    except Exception:
-        logger.exception("Spine detection failed on frame %d", frame_index)
+    except Exception as exc:
+        if is_retryable_error(exc):
+            logger.warning(
+                "Spine detection skipped frame %d after model fallbacks (%s)",
+                frame_index,
+                type(exc).__name__,
+            )
+        else:
+            logger.exception("Spine detection failed on frame %d", frame_index)
         return []
 
 

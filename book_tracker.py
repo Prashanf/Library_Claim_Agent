@@ -30,6 +30,57 @@ def _normalize_text(text: str | None) -> str:
     return re.sub(r"\s+", " ", text.strip().lower())
 
 
+_NON_TRACKABLE_TITLES = {
+    "unreadable spine",
+    "unreadable",
+    "unknown",
+    "unknown title",
+    "illegible",
+    "none",
+    "null",
+    "n/a",
+}
+
+
+def _is_trackable_title(title: str | None) -> bool:
+    norm = _normalize_text(title)
+    if not norm or norm in _NON_TRACKABLE_TITLES:
+        return False
+    compact = re.sub(r"[\s\W_]+", "", norm, flags=re.UNICODE)
+    alpha_count = sum(1 for ch in norm if ch.isalpha())
+    if alpha_count == 0 and len(compact) <= 2:
+        return False
+    return alpha_count >= 2 or len(compact) >= 3
+
+
+def _author_tokens(author: str | None) -> set[str]:
+    if not author:
+        return set()
+    return {
+        tok
+        for tok in re.findall(r"[^\W\d_]{4,}", author.lower(), flags=re.UNICODE)
+        if tok not in {"and", "with", "prof", "edition"}
+    }
+
+
+def _title_content_words(title: str | None) -> list[str]:
+    norm = _normalize_text(title)
+    return [
+        tok
+        for tok in re.findall(r"[^\W_]{2,}", norm, flags=re.UNICODE)
+        if tok not in {"the", "and", "for", "of", "in", "on", "to", "a", "an", "by"}
+    ]
+
+
+def _is_title_subset(a: str, b: str) -> bool:
+    words_a = set(_title_content_words(a))
+    words_b = set(_title_content_words(b))
+    if not words_a or not words_b:
+        return False
+    shorter, longer = (words_a, words_b) if len(words_a) <= len(words_b) else (words_b, words_a)
+    return len(shorter) >= 2 and shorter.issubset(longer)
+
+
 @dataclass
 class TrackedBook:
     """A unique book tracked across one or more camera frames."""
@@ -100,23 +151,33 @@ class BookTracker:
 
     def _find_match(self, title: str, author: str | None) -> TrackedBook | None:
         """Find the best matching tracked book using title similarity and author tiebreaker."""
-        norm_title = _normalize_text(title)
-        if not norm_title or norm_title == "unreadable spine":
+        if not _is_trackable_title(title):
             return None
 
         best_book: TrackedBook | None = None
         best_score: tuple[float, float] = (-1.0, -1.0)
+        new_author_tokens = _author_tokens(author)
 
         for candidate in self.books:
             author_sim = 0.0
+            shared_author = False
             both_have_authors = bool(author and candidate.author)
             if both_have_authors:
                 author_sim = self._similarity(author, candidate.author)
+                cand_tokens = _author_tokens(candidate.author)
+                shared_author = bool(new_author_tokens and cand_tokens and (new_author_tokens & cand_tokens))
+                if shared_author:
+                    author_sim = max(author_sim, 0.72)
                 # Clearly different known authors should never merge on a short similar title.
-                if author_sim < 0.55:
+                if author_sim < 0.55 and not shared_author:
                     continue
 
             title_sim = self._similarity(title, candidate.title)
+            subset_with_author = (
+                both_have_authors
+                and (author_sim >= 0.65 or shared_author)
+                and _is_title_subset(title, candidate.title)
+            )
             # Handle frames where one pass only read the author's name as the title.
             author_only_match = (
                 both_have_authors
@@ -126,10 +187,15 @@ class BookTracker:
                     or self._similarity(candidate.title, candidate.author) >= 0.85
                 )
             )
-            if title_sim < self.similarity_threshold and not author_only_match:
+            if title_sim < self.similarity_threshold and not author_only_match and not subset_with_author:
                 continue
 
-            score = (max(title_sim, 0.85 if author_only_match else 0.0), author_sim)
+            effective_title_score = title_sim
+            if author_only_match:
+                effective_title_score = max(effective_title_score, 0.85)
+            if subset_with_author:
+                effective_title_score = max(effective_title_score, 0.78)
+            score = (effective_title_score, author_sim)
             if score > best_score:
                 best_score = score
                 best_book = candidate
@@ -141,6 +207,14 @@ class BookTracker:
     ) -> tuple[TrackedBook, bool]:
         """Add a detected spine + identification to the tracker, deduplicating against existing books."""
         title = identification.title.strip() or spine.raw_text.strip() or "Unreadable Spine"
+        if not _is_trackable_title(title):
+            logger.debug("Skipping non-trackable spine detection (%r)", title)
+            return TrackedBook(
+                book_id="",
+                title=title,
+                author=identification.author,
+                confidence=identification.confidence,
+            ), False
         existing = self._find_match(title, identification.author)
 
         if existing is not None:

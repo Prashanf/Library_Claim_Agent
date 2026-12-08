@@ -101,6 +101,7 @@ async def _generate_json(
         config,
         explicit_client=client,
         timeout_ms=20_000,
+        request_timeout_s=23.0,
         op_name="OCR",
     )
     return raw_text

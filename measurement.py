@@ -165,6 +165,7 @@ async def _analyze_image_json(
             config,
             explicit_client=client,
             timeout_ms=25_000,
+            request_timeout_s=28.0,
             op_name="Measurement",
         )
         return _parse_json_object(raw_text)
@@ -201,6 +202,79 @@ class RoomEstimate:
     confidence: float = 0.0
 
 
+def _compute_scale_from_detection(
+    parsed: dict[str, Any],
+    *,
+    known_width_cm: float | None,
+    known_height_cm: float | None,
+    method: str,
+    reference_description: str,
+    default_confidence: float = 0.8,
+) -> ScaleCalibration | None:
+    """Compute a ScaleCalibration from a detected bounding box and 1 or 2 known cm dimensions."""
+    if not parsed or not parsed.get("found"):
+        return None
+
+    bbox = parsed.get("bbox") if isinstance(parsed.get("bbox"), dict) else {}
+    px_w = _safe_float(parsed.get("pixel_width"), _safe_float(bbox.get("width")))
+    px_h = _safe_float(parsed.get("pixel_height"), _safe_float(bbox.get("height")))
+    if max(px_w, px_h) < 8:
+        return None
+
+    confidence = _clamp_confidence(parsed.get("confidence"), default_confidence)
+    w_cm = float(known_width_cm) if known_width_cm and 1.0 <= float(known_width_cm) <= 1000.0 else 0.0
+    h_cm = float(known_height_cm) if known_height_cm and 1.0 <= float(known_height_cm) <= 1000.0 else 0.0
+    if w_cm <= 0 and h_cm <= 0:
+        return None
+
+    if w_cm > 0 and h_cm > 0:
+        longer_cm = max(w_cm, h_cm)
+        shorter_cm = min(w_cm, h_cm)
+        orientation = str(parsed.get("orientation") or "").strip().lower()
+        if orientation == "vertical" or (orientation != "horizontal" and px_h > px_w):
+            longer_px = px_h if px_h > 0 else px_w
+            shorter_px = px_w if px_w > 0 else 0.0
+        else:
+            longer_px = px_w if px_w > 0 else px_h
+            shorter_px = px_h if px_h > 0 else 0.0
+
+        if longer_px <= 0:
+            return None
+        primary_ppc = longer_px / longer_cm
+        if shorter_px > 0 and shorter_cm > 0:
+            secondary_ppc = shorter_px / shorter_cm
+            diff_ratio = abs(primary_ppc - secondary_ppc) / max(primary_ppc, secondary_ppc)
+            if diff_ratio > 0.20:
+                pixels_per_cm = (primary_ppc + secondary_ppc) / 2.0
+                confidence = round(confidence * 0.7, 3)
+            else:
+                pixels_per_cm = primary_ppc
+        else:
+            pixels_per_cm = primary_ppc
+    elif h_cm > 0:
+        px = px_h if px_h > 0 else px_w
+        if px <= 0:
+            return None
+        pixels_per_cm = px / h_cm
+        confidence = round(min(confidence, 0.75), 3)
+    else:
+        px = px_w if px_w > 0 else px_h
+        if px <= 0:
+            return None
+        pixels_per_cm = px / w_cm
+        confidence = round(min(confidence, 0.75), 3)
+
+    if pixels_per_cm <= 0:
+        return None
+
+    return ScaleCalibration(
+        pixels_per_cm=round(pixels_per_cm, 3),
+        method=method,
+        confidence=round(confidence, 3),
+        reference_description=reference_description,
+    )
+
+
 async def calibrate_from_reference_object(
     frame_bytes: bytes,
     object_type: str = "credit_card",
@@ -235,50 +309,69 @@ Return ONLY the JSON object.
 """.strip()
 
     parsed = await _analyze_image_json(frame_bytes, prompt, model_id=model_id, client=client)
-    if not parsed or not parsed.get("found"):
-        return None
-
-    bbox = parsed.get("bbox") if isinstance(parsed.get("bbox"), dict) else {}
-    px_w = _safe_float(parsed.get("pixel_width"), _safe_float(bbox.get("width")))
-    px_h = _safe_float(parsed.get("pixel_height"), _safe_float(bbox.get("height")))
-    if px_w <= 0 and px_h <= 0:
-        return None
-
     longer_cm = max(known_width, known_height)
     shorter_cm = min(known_width, known_height)
-    orientation = str(parsed.get("orientation") or "").strip().lower()
-    if orientation == "vertical" or (orientation != "horizontal" and px_h > px_w):
-        longer_px = px_h if px_h > 0 else px_w
-        shorter_px = px_w if px_w > 0 else 0.0
-    else:
-        longer_px = px_w if px_w > 0 else px_h
-        shorter_px = px_h if px_h > 0 else 0.0
-
-    if longer_px <= 0:
-        return None
-
-    primary_ppc = longer_px / longer_cm
-    confidence = _clamp_confidence(parsed.get("confidence"), 0.8)
-
-    if shorter_px > 0 and shorter_cm > 0:
-        secondary_ppc = shorter_px / shorter_cm
-        diff_ratio = abs(primary_ppc - secondary_ppc) / max(primary_ppc, secondary_ppc)
-        if diff_ratio > 0.20:
-            pixels_per_cm = (primary_ppc + secondary_ppc) / 2.0
-            confidence = round(confidence * 0.7, 3)
-        else:
-            pixels_per_cm = primary_ppc
-    else:
-        pixels_per_cm = primary_ppc
-
-    if pixels_per_cm <= 0:
-        return None
-
-    return ScaleCalibration(
-        pixels_per_cm=round(pixels_per_cm, 3),
+    return _compute_scale_from_detection(
+        parsed or {},
+        known_width_cm=known_width,
+        known_height_cm=known_height,
         method=canonical_type,
-        confidence=round(confidence, 3),
         reference_description=f"{display_name} ({longer_cm}x{shorter_cm} cm)",
+        default_confidence=0.8,
+    )
+
+
+async def calibrate_from_custom_object(
+    frame_bytes: bytes,
+    object_description: str,
+    known_height_cm: float | None = None,
+    known_width_cm: float | None = None,
+    *,
+    model_id: str | None = None,
+    client: genai.Client | None = None,
+) -> ScaleCalibration | None:
+    """Detect a user-described object in a frame and calibrate scale from spoken cm dimensions."""
+    desc = re.sub(r"\s+", " ", (object_description or "").strip())
+    if not desc or not frame_bytes:
+        return None
+    h_cm = float(known_height_cm) if known_height_cm is not None and known_height_cm > 0 else None
+    w_cm = float(known_width_cm) if known_width_cm is not None and known_width_cm > 0 else None
+    if h_cm is None and w_cm is None:
+        return None
+
+    if h_cm and w_cm:
+        dim_text = f"approximately {h_cm:g} cm tall by {w_cm:g} cm wide"
+        dim_label = f"{h_cm:g}x{w_cm:g} cm"
+    elif h_cm:
+        dim_text = f"approximately {h_cm:g} cm tall"
+        dim_label = f"{h_cm:g} cm tall"
+    else:
+        dim_text = f"approximately {w_cm:g} cm wide"
+        dim_label = f"{w_cm:g} cm wide"
+
+    prompt = f"""
+Look at this image. Find the object described by the user: "{desc}".
+The user stated this object measures {dim_text}.
+
+Return a JSON object with:
+- found: true/false — whether you can clearly see "{desc}" in the image
+- bbox: {{"x": int, "y": int, "width": int, "height": int}} — bounding box in pixels (only if found)
+- pixel_width: int — width of the object in pixels (only if found)
+- pixel_height: int — height of the object in pixels (only if found)
+- orientation: "horizontal" or "vertical" — primary orientation in the image (only if found)
+- confidence: float 0-1
+
+Return ONLY the JSON object.
+""".strip()
+
+    parsed = await _analyze_image_json(frame_bytes, prompt, model_id=model_id, client=client)
+    return _compute_scale_from_detection(
+        parsed or {},
+        known_width_cm=w_cm,
+        known_height_cm=h_cm,
+        method="user_reference",
+        reference_description=f"{desc} ({dim_label})",
+        default_confidence=0.72,
     )
 
 
@@ -560,11 +653,16 @@ async def estimate_room_surfaces(
         return estimate_room_from_size_label("medium_bedroom")
 
     sampled = _sample_evenly(frames, max_count=5)
-    prompt = """
-Analyze the room visible in this image. Estimate the room's dimensions.
+    anchor_note = (
+        f"\nVisual scale anchor reference: {calibration.reference_description}."
+        if calibration.reference_description
+        else ""
+    )
+    prompt = f"""
+Analyze the room visible in this image. Estimate the room's dimensions.{anchor_note}
 
 Return a JSON object with:
-- walls_visible: list of {"wall_id": int, "estimated_width_px": int, "estimated_height_px": int}
+- walls_visible: list of {{"wall_id": int, "estimated_width_px": int, "estimated_height_px": int}}
 - floor_visible: true/false
 - estimated_floor_width_px: int (if floor visible)
 - estimated_floor_depth_px: int (if floor visible, depth = how far the floor extends)
@@ -683,6 +781,7 @@ __all__ = [
     "ScaleCalibration",
     "SpineMeasurement",
     "auto_calibrate",
+    "calibrate_from_custom_object",
     "calibrate_from_door",
     "calibrate_from_reference_object",
     "calibrate_from_shelf_spacing",

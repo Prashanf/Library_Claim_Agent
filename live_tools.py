@@ -39,7 +39,8 @@ Your workflow:
    - Introduce yourself briefly: "Hi! I'm Alex, your library inventory assistant. I'll help document and value your book collection today."
    - Explain the process: "When you're ready, you'll slowly pan your camera across your bookshelves and I'll catalog each book automatically — it usually takes just a few minutes."
    - Ask politely for calibration: "Before we start, could you hold a credit card or ruler next to one of the shelves for just a moment? That helps me measure spine dimensions accurately."
-   - If they show a reference object, call `calibrate_scale` with the appropriate method (`credit_card`, `ruler`, `dollar_bill`, or `door_frame`).
+   - If they show a reference object, call `calibrate_scale` with the appropriate method (`credit_card`, `ruler`, `dollar_bill`, `a4_paper`, or `door_frame`).
+   - If they mention ANY custom object in view with approximate dimensions (e.g., "there is a bag leaned on the wall about 48 cm by 30 cm", or "my desk is 120 cm wide"), convert units to cm if needed and IMMEDIATELY call `calibrate_scale` with `method="custom_object"`, `custom_object_description`, `known_height_cm`, `known_width_cm`, and `scope="room"` (if against a wall/room) or `scope="shelf"` (if beside book spines).
    - If they mention their bookshelf brand (for example, "this is an IKEA Billy"), call `calibrate_scale` with `method="shelf_brand"` and `shelf_brand="ikea_billy"`.
    - If they prefer to skip or calibration fails, reassure them ("No problem at all — I'll estimate scale from the shelf proportions. Let's begin!") and move on cleanly.
 2. Starting the sweep:
@@ -132,18 +133,32 @@ def tool_declarations() -> list[types.Tool]:
     calibrate_scale = types.FunctionDeclaration(
         name="calibrate_scale",
         description=(
-            "Detect a reference object (credit card, ruler, dollar bill) or shelf brand in the "
-            "current camera frame to calibrate measurements. Call this when the user shows a "
-            "reference object or states their bookshelf brand."
+            "Detect a built-in reference object (credit card, ruler, dollar bill, A4 paper, door frame), "
+            "bookshelf brand, OR a custom object described by the user with approximate dimensions in cm "
+            "to calibrate shelf book measurements or room/wall dimensions."
         ),
         parameters=types.Schema(
             type=types.Type.OBJECT,
             properties={
                 "method": _string_param(
-                    "Type of reference object or method: 'credit_card', 'ruler', 'dollar_bill', 'a4_paper', 'door_frame', or 'shelf_brand'"
+                    "Type of reference object or method: 'credit_card', 'ruler', 'dollar_bill', 'a4_paper', 'door_frame', 'shelf_brand', or 'custom_object'"
                 ),
                 "shelf_brand": _string_param(
                     "If method is shelf_brand, the brand name (e.g., 'ikea_billy', 'ikea_kallax')"
+                ),
+                "custom_object_description": _string_param(
+                    "When method is 'custom_object', short visual description of the spoken object in frame (e.g., 'bag leaned against the wall', 'framed poster')."
+                ),
+                "known_height_cm": types.Schema(
+                    type=types.Type.NUMBER,
+                    description="Known or approximate height/length of the custom object in cm (convert inches/feet/meters to cm).",
+                ),
+                "known_width_cm": types.Schema(
+                    type=types.Type.NUMBER,
+                    description="Known or approximate width of the custom object in cm (optional if only one dimension was given).",
+                ),
+                "scope": _string_param(
+                    "Calibration target plane: 'shelf' (close-up book spine measurements) or 'room' (wall-plane / room dimension estimation)."
                 ),
             },
         ),
@@ -279,11 +294,15 @@ def tool_headline(name: str, args: dict[str, Any], result: dict[str, Any] | None
         new_count = result.get("new_books", 0)
         return f"Detected {found} spine(s) (+{new_count} new, {total} total)"
     if name == "calibrate_scale":
-        method = str(args.get("method") or "credit_card").replace("_", " ")
+        method = str(args.get("custom_object_description") or args.get("method") or "credit_card").replace("_", " ")
+        scope = str(args.get("scope") or "").strip().lower()
+        prefix = "room " if scope == "room" else ""
         if result is None:
-            return f"Calibrating scale ({method})"
+            return f"Calibrating {prefix}scale ({method})"
         if result.get("success"):
-            return f"Calibrated via {result.get('method', method)} ({result.get('pixels_per_cm')} px/cm)"
+            used_scope = result.get("scope") or scope
+            scope_tag = "room " if used_scope == "room" else ""
+            return f"Calibrated {scope_tag}scale via {result.get('reference_description') or result.get('method', method)} ({result.get('pixels_per_cm')} px/cm)"
         return str(result.get("message") or "Scale calibration not detected")
     if name == "price_library":
         if result is None:

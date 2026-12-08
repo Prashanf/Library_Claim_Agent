@@ -23,6 +23,7 @@ DEFAULT_FALLBACK_FLASH_MODELS = (
     "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
     "gemini-3.6-flash",
+    "gemini-2.5-flash",
 )
 
 RETRYABLE_ERROR_MARKERS = (
@@ -134,8 +135,13 @@ def get_rotating_client(*, timeout_ms: int = 25_000) -> tuple[genai.Client, str 
 
 
 def is_retryable_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return True
     err_text = str(exc)
-    return any(marker in err_text for marker in RETRYABLE_ERROR_MARKERS)
+    if any(marker in err_text for marker in RETRYABLE_ERROR_MARKERS):
+        return True
+    lowered = err_text.lower()
+    return "timeout" in lowered or "timed out" in lowered
 
 
 def is_rate_limit_error(exc: Exception) -> bool:

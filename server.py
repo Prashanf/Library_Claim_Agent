@@ -81,6 +81,7 @@ from live_tools import (  # noqa: E402
 from measurement import (  # noqa: E402
     ScaleCalibration,
     auto_calibrate,
+    calibrate_from_custom_object,
     calibrate_from_door,
     calibrate_from_reference_object,
     calibrate_from_shelf_spacing,
@@ -154,6 +155,8 @@ class IntakeSession:
     prices: dict[str, Any] = field(default_factory=dict)
     room_measurements: dict[str, Any] = field(default_factory=dict)
     calibration: ScaleCalibration | None = None
+    room_calibration: ScaleCalibration | None = None
+    room_anchor_frames: list[bytes] = field(default_factory=list)
     shelf_brand: str | None = None
     sweep_active: bool = False
     book_tracker: BookTracker = field(default_factory=BookTracker)
@@ -260,6 +263,8 @@ def _sync_session_inventory(session: IntakeSession) -> None:
         sm = session.sweep_manager
         if sm.calibration is not None:
             session.calibration = sm.calibration
+        if sm.room_calibration is not None:
+            session.room_calibration = sm.room_calibration
         if sm.room_measurements:
             session.room_measurements = sm.room_measurements
         if sm.pricing_result:
@@ -301,6 +306,10 @@ def _ensure_sweep_manager(
         )
         if session.calibration is not None:
             session.sweep_manager.calibration = session.calibration
+        if session.room_calibration is not None:
+            session.sweep_manager.room_calibration = session.room_calibration
+        if session.room_anchor_frames:
+            session.sweep_manager.room_anchor_frames = list(session.room_anchor_frames)
     else:
         session.sweep_manager.attach_transport(websocket=websocket, send_fn=send_fn)
     return session.sweep_manager
@@ -328,13 +337,14 @@ def _apply_calibration_to_books(session: IntakeSession) -> tuple[int, float | No
 
 
 def _calibration_payload(session: IntakeSession) -> dict[str, Any] | None:
-    if session.calibration is None:
+    cal = session.calibration or session.room_calibration
+    if cal is None:
         return None
     return {
-        "method": session.calibration.method,
-        "pixels_per_cm": session.calibration.pixels_per_cm,
-        "confidence": session.calibration.confidence,
-        "reference_description": session.calibration.reference_description,
+        "method": cal.method,
+        "pixels_per_cm": cal.pixels_per_cm,
+        "confidence": cal.confidence,
+        "reference_description": cal.reference_description,
     }
 
 
@@ -433,18 +443,25 @@ async def _calibrate_scale(
     session: IntakeSession,
     method: str = "credit_card",
     shelf_brand: str | None = None,
+    custom_object_description: str | None = None,
+    known_height_cm: float | None = None,
+    known_width_cm: float | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
-    """Calibrate pixels-per-cm once per session using a reference object or shelf brand."""
+    """Calibrate pixels-per-cm using a preset, shelf brand, or custom spoken object."""
     if shelf_brand:
         session.shelf_brand = shelf_brand
 
-    frame = session.last_frame
-    if frame is None and session.frame_sampler.stored_frames:
-        frame = session.frame_sampler.stored_frames[-1]
-    elif frame is not None and time.monotonic() - session.last_frame_at > 12.0:
-        frame = session.frame_sampler.stored_frames[-1] if session.frame_sampler.stored_frames else frame
+    candidate_frames: list[bytes] = []
+    if session.last_frame is not None:
+        candidate_frames.append(session.last_frame)
+    for frame_buf in (
+        list(session.sweep_manager.sweep_frames[-4:]) if session.sweep_manager is not None else []
+    ) + list(session.frame_sampler.stored_frames[-4:]):
+        if frame_buf not in candidate_frames:
+            candidate_frames.append(frame_buf)
 
-    if frame is None:
+    if not candidate_frames:
         return {
             "success": False,
             "message": "No camera frame available yet. Ask the user to turn on the camera and show the reference object.",
@@ -452,39 +469,85 @@ async def _calibrate_scale(
 
     session_client = _pipeline_client(session)
     normalized_method = (method or "credit_card").strip().lower()
-
-    if normalized_method == "shelf_brand" or shelf_brand:
-        cal = await _call_pipeline_fn(
-            calibrate_from_shelf_spacing,
-            frame,
-            shelf_brand=shelf_brand,
-            model_id=session.flash_model,
-            client=session_client,
-        )
-    elif normalized_method == "door_frame":
-        cal = await _call_pipeline_fn(
-            calibrate_from_door,
-            frame,
-            model_id=session.flash_model,
-            client=session_client,
-        )
-    else:
-        cal = await _call_pipeline_fn(
-            calibrate_from_reference_object,
-            frame,
-            object_type=normalized_method,
-            model_id=session.flash_model,
-            client=session_client,
-        )
-
-    if cal is None:
-        label = normalized_method.replace("_", " ")
+    has_custom = bool(
+        (custom_object_description and custom_object_description.strip())
+        and (known_height_cm or known_width_cm)
+    )
+    if normalized_method == "custom_object" and not has_custom:
         return {
             "success": False,
-            "message": f"Could not detect a {label} in the current frame. Please hold it closer to the camera.",
+            "message": "Please mention both the object and at least one approximate size in cm.",
         }
 
-    session.calibration = cal
+    cal: ScaleCalibration | None = None
+    matched_frame: bytes | None = None
+    for frame in candidate_frames[:4]:
+        if has_custom or normalized_method == "custom_object":
+            cal = await _call_pipeline_fn(
+                calibrate_from_custom_object,
+                frame,
+                object_description=custom_object_description or "",
+                known_height_cm=known_height_cm,
+                known_width_cm=known_width_cm,
+                model_id=session.flash_model,
+                client=session_client,
+            )
+        elif normalized_method == "shelf_brand" or shelf_brand:
+            cal = await _call_pipeline_fn(
+                calibrate_from_shelf_spacing,
+                frame,
+                shelf_brand=shelf_brand,
+                model_id=session.flash_model,
+                client=session_client,
+            )
+        elif normalized_method == "door_frame":
+            cal = await _call_pipeline_fn(
+                calibrate_from_door,
+                frame,
+                model_id=session.flash_model,
+                client=session_client,
+            )
+        else:
+            cal = await _call_pipeline_fn(
+                calibrate_from_reference_object,
+                frame,
+                object_type=normalized_method,
+                model_id=session.flash_model,
+                client=session_client,
+            )
+        if cal is not None:
+            matched_frame = frame
+            break
+
+    if cal is None:
+        label = (custom_object_description or normalized_method).replace("_", " ")
+        return {
+            "success": False,
+            "message": f"Could not detect {label} in recent camera frames. Please point the camera at it clearly.",
+        }
+
+    raw_scope = (scope or "").strip().lower()
+    if raw_scope in {"room", "shelf"}:
+        target_scope = raw_scope
+    elif (has_custom or normalized_method == "door_frame") and session.calibration is not None:
+        target_scope = "room"
+    elif has_custom and any(
+        kw in (custom_object_description or "").lower()
+        for kw in ("wall", "door", "floor", "window", "bag", "chair", "table", "desk", "sofa")
+    ):
+        target_scope = "room"
+    else:
+        target_scope = "shelf"
+
+    if target_scope == "room":
+        session.room_calibration = cal
+        if session.calibration is None:
+            session.calibration = cal
+        if matched_frame is not None and matched_frame not in session.room_anchor_frames:
+            session.room_anchor_frames = (session.room_anchor_frames + [matched_frame])[-5:]
+    else:
+        session.calibration = cal
+
     session.room_measurements["calibration_method"] = cal.method
     spines_measured, _ = _apply_calibration_to_books(session)
     _sync_session_inventory(session)
@@ -492,6 +555,7 @@ async def _calibrate_scale(
 
     return {
         "success": True,
+        "scope": target_scope,
         "method": cal.method,
         "pixels_per_cm": cal.pixels_per_cm,
         "confidence": cal.confidence,
@@ -506,12 +570,14 @@ async def _measure_room(
 ) -> dict[str, Any]:
     """Calibrate scale if needed, measure all tracked book spines in cm, and estimate room areas."""
     frames = list(session.frame_sampler.stored_frames)
+    if session.sweep_manager is not None and session.sweep_manager.sweep_frames:
+        frames = list(session.sweep_manager.sweep_frames)
     if session.last_frame is not None and (not frames or frames[-1] != session.last_frame):
         frames.append(session.last_frame)
 
     session_client = _pipeline_client(session)
 
-    if session.calibration is None:
+    if session.calibration is None and session.room_calibration is None:
         session.calibration = await _call_pipeline_fn(
             auto_calibrate,
             frames,
@@ -520,13 +586,18 @@ async def _measure_room(
             client=session_client,
         )
 
-    calibration = session.calibration
+    room_cal = session.room_calibration or session.calibration
+    if session.calibration is None and room_cal is not None:
+        session.calibration = room_cal
+
     spines_measured, avg_book_height_cm = _apply_calibration_to_books(session)
 
+    anchor_list = session.room_anchor_frames[-3:]
+    room_frames = anchor_list + [frame for frame in frames[-10:] if frame not in anchor_list]
     room_estimate = await _call_pipeline_fn(
         estimate_room_surfaces,
-        frames,
-        calibration,
+        room_frames,
+        room_cal,
         user_room_size=user_room_size,
         model_id=session.flash_model,
         client=session_client,
@@ -546,8 +617,8 @@ async def _measure_room(
     session.revision += 1
 
     return {
-        "calibration_method": calibration.method,
-        "calibration_confidence": calibration.confidence,
+        "calibration_method": room_cal.method,
+        "calibration_confidence": room_cal.confidence,
         "spines_measured": spines_measured,
         "avg_book_height_cm": avg_book_height_cm,
         "floor_area_m2": room_estimate.floor_area_m2,
@@ -1305,7 +1376,7 @@ async def _serve_live_websocket(
             session.tasks.discard(done)
             if not done.cancelled():
                 error = done.exception()
-                if error:
+                if error and not isinstance(error, WebSocketDisconnect):
                     logger.error("Background task failed: %s", type(error).__name__)
 
         task.add_done_callback(finished)
@@ -1365,15 +1436,27 @@ async def _serve_live_websocket(
                 else:
                     result = await _detect_books_in_frame(session)
             elif name == "calibrate_scale":
+                raw_h = args.get("known_height_cm")
+                raw_w = args.get("known_width_cm")
                 result = await _calibrate_scale(
                     session,
                     method=str(args.get("method") or "credit_card"),
                     shelf_brand=args.get("shelf_brand"),
+                    custom_object_description=args.get("custom_object_description"),
+                    known_height_cm=float(raw_h) if raw_h is not None else None,
+                    known_width_cm=float(raw_w) if raw_w is not None else None,
+                    scope=args.get("scope"),
                 )
-                if result.get("success") and session.calibration is not None:
-                    sweep_manager.calibration = session.calibration
-                    sweep_manager.stats.calibration_method = session.calibration.method
-                    sweep_manager.stats.calibration_confidence = session.calibration.confidence
+                active_cal = session.calibration or session.room_calibration
+                if result.get("success") and active_cal is not None:
+                    if session.calibration is not None:
+                        sweep_manager.calibration = session.calibration
+                    if session.room_calibration is not None:
+                        sweep_manager.room_calibration = session.room_calibration
+                    if session.room_anchor_frames:
+                        sweep_manager.room_anchor_frames = list(session.room_anchor_frames)
+                    sweep_manager.stats.calibration_method = active_cal.method
+                    sweep_manager.stats.calibration_confidence = active_cal.confidence
                     await send(
                         {
                             "type": "measurement_update",
@@ -1855,6 +1938,10 @@ async def _serve_live_websocket(
             for task in done:
                 task.result()
         finally:
+            for task in pair:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*pair, return_exceptions=True)
             with contextlib.suppress(Exception):
                 await live_ctx.__aexit__(None, None, None)
     except WebSocketDisconnect:
