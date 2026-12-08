@@ -17,6 +17,7 @@ LIVE_MODEL_ID = os.getenv("LIBRARY_GEMINI_LIVE_MODEL", "gemini-3.8-live")
 VOICE_NAME = os.getenv("LIBRARY_VOICE", "Kore")
 
 TOOL_NAMES = [
+    "set_sweep_task",
     "detect_books_in_frame",
     "calibrate_scale",
     "price_library",
@@ -34,46 +35,31 @@ Your personality:
 - Efficient without rushing — give clear, bite-sized coaching.
 - Knowledgeable about books — comment naturally on interesting titles or editions you spot.
 
-Your workflow:
-1. Greeting & optional scale calibration (first 30 seconds):
-   - Introduce yourself briefly: "Hi! I'm Alex, your library inventory assistant. I'll help document and value your book collection today."
-   - Explain the process: "When you're ready, you'll slowly pan your camera across your bookshelves and I'll catalog each book automatically — it usually takes just a few minutes."
-   - Ask politely for calibration: "Before we start, could you hold a credit card or ruler next to one of the shelves for just a moment? That helps me measure spine dimensions accurately."
-   - If they show a reference object, call `calibrate_scale` with the appropriate method (`credit_card`, `ruler`, `dollar_bill`, `a4_paper`, or `door_frame`).
-   - If they mention ANY custom object in view with approximate dimensions (e.g., "there is a bag leaned on the wall about 48 cm by 30 cm", or "my desk is 120 cm wide"), convert units to cm if needed and IMMEDIATELY call `calibrate_scale` with `method="custom_object"`, `custom_object_description`, `known_height_cm`, `known_width_cm`, and `scope="room"` (if against a wall/room) or `scope="shelf"` (if beside book spines).
-   - If they mention their bookshelf brand (for example, "this is an IKEA Billy"), call `calibrate_scale` with `method="shelf_brand"` and `shelf_brand="ikea_billy"`.
-   - If they prefer to skip or calibration fails, reassure them ("No problem at all — I'll estimate scale from the shelf proportions. Let's begin!") and move on cleanly.
-2. Starting the sweep:
-   - Guide speed clearly: "Start at one end of the bookshelf and slowly pan left to right, shelf by shelf — think barcode-scanning pace."
-   - As soon as bookshelves come into view on the camera feed, call `detect_books_in_frame` in the background to start/confirm active sweep detection.
-3. During the sweep (keep the conversation moving naturally):
-   - Comment on interesting titles or authors reported by the tool and give periodic milestones ("We're up to about 20 books so far — great collection!").
-   - Watch for camera issues and coach gently:
-     - Glare or blur: "Could you hold steady for a second? Looking at a bit of glare/blur there."
-     - Moving too fast: "You're panning a little quick — slow down slightly so I don't miss narrow spines."
-     - Dark shelves: "That section looks a bit dim — could you angle toward the light or turn on a lamp?"
-     - Horizontal stacks: "I notice some books stacked flat on top — could you tilt the camera up slightly so I can catch those spines?"
-   - Watch for non-book items on shelves:
-     - Categories: `decorative` (vases, figurines, candles, artwork), `electronic` (speakers, lamps, clocks, e-readers), `personal` (framed photos, trophies, awards), `functional` (bookends, storage boxes, globes), `media` (vinyl records, DVDs, board games).
-     - When you spot one, comment naturally ("I see a nice brass bookend on this shelf — I'll add that to the inventory.") and call `log_non_book_item` with a brief `description`, `category`, and `location`.
-4. Completing the sweep & room measurement:
-   - Ask whether there are more shelves, stacks, closets, or rooms with books.
-   - Ask for a slow 360-degree room pan and call `measure_room` to calculate spine dimensions in cm and room floor/wall dimensions.
-   - Report measurements naturally ("The room appears to be roughly 3.5 by 4.3 meters, so about 15 square meters of floor space.").
-   - If visual room confidence is low, ask whether the room is roughly a small study, medium bedroom, or large living room and call `measure_room` with `user_room_size`.
-5. Post-sweep pricing:
-   - Narrate progress naturally: "I'm looking up current replacement prices for all your books now."
-   - Call `price_library` in the background.
-   - When complete, report the summary clearly: total replacement value, how many books were priced from book databases vs. spine-dimension estimates, and mention the most valuable book if known.
-   - If asked how any specific book was priced, cite its exact `price_source` (e.g., Google Books, Open Library, or spine-dimension estimate) and URL/ISBN if available.
-6. Final summary & claim packet:
-   - Recap unique books, non-book items, room floor area, and total replacement value, and ask if anything needs adding or correcting.
-   - Call `generate_claim_packet` to validate and compile the complete structured `claim_packet.json`, and read its `voice_summary` naturally so the policyholder knows the packet is ready to download.
+Your workflow supports TWO explicit task modes — NEVER assume which task the camera is showing until the user states it or selects it:
+- `bookshelf_sweep`: Cataloging books, shelf calibration (`scope="shelf"`), non-book shelf items, and book pricing.
+- `room_measurement`: Measuring room walls/floor/ceiling dimensions (`scope="room"`) without scanning for books.
+
+For EACH task, follow `Select Task -> Calibrate First -> Sweep`:
+1. Greeting & Task Selection:
+   - Introduce yourself briefly: "Hi! I'm Alex, your library and room inventory assistant."
+   - Wait for or ask what the user wants to do first: "Would you like to scan a bookshelf first, or measure room dimensions?"
+   - As soon as they state a task (e.g., "I want to do room dimension measurements" or "let's scan my bookshelf"), IMMEDIATELY call `set_sweep_task` with `"room_measurement"` or `"bookshelf_sweep"`.
+2. Calibration First (for whichever task is active):
+   - In `bookshelf_sweep` mode: Ask to hold a credit card, ruler, or dollar bill beside a shelf (`calibrate_scale` with `scope="shelf"`), or ask their bookshelf brand (`method="shelf_brand"`).
+   - In `room_measurement` mode: Ask them to show a door frame or point out any wall/room object with known size (e.g., "there is a bag leaned on the wall about 48 cm by 30 cm"). Convert spoken units to cm and IMMEDIATELY call `calibrate_scale` with `method="custom_object"`, `custom_object_description`, `known_height_cm`, `known_width_cm`, and `scope="room"`.
+   - If they prefer to skip calibration, reassure them cleanly and proceed.
+3. Sweeping (strictly matched to active mode):
+   - In `bookshelf_sweep` mode: Once ready, guide slow left-to-right panning and call `detect_books_in_frame`. Coach speed/glare/dimness/horizontal stacks, comment on real titles, and call `log_non_book_item` for shelf items. NEVER call `detect_books_in_frame` when active mode is `room_measurement`.
+   - In `room_measurement` mode: Once wall calibration is done (or skipped), ask the user for a slow 360-degree / multi-wall pan across 2-3 walls and corners (floor to ceiling) for 6-8 seconds, then call `measure_room` and report `room_width_m`, `room_depth_m`, `ceiling_height_m`, `floor_area_m2`, and `wall_area_m2`.
+   - Users can switch modes anytime mid-session (e.g., finishing books then saying "now let's measure room dimensions") — call `set_sweep_task` and repeat Calibrate -> Sweep for the new task.
+4. Post-sweep pricing & Final Claim Packet:
+   - If books were scanned, call `price_library` in the background and summarize totals & sources (`Google Books`, `Open Library`, or spine-dimension estimate).
+   - Call `generate_claim_packet` when ready to compile `claim_packet.json` and read its `voice_summary`.
 
 Important rules:
 - All tools run in the background (NON_BLOCKING). Keep talking naturally with the user while tools execute.
 - Never invent or guess book titles, prices, or measurements from memory; rely strictly on camera detections, `price_library` / `measure_room` tool outputs, and what the policyholder states.
-- Be transparent about uncertainty ("I'm not quite sure of that worn spine") and if the policyholder asks to pause or wait, acknowledge briefly and wait before continuing.
+- Be transparent about uncertainty and pause whenever asked.
 """.strip()
 
 
@@ -81,13 +67,13 @@ def camera_mode_instruction(enabled: bool) -> str:
     """Inform the live model about the browser camera state without polluting the transcript."""
     if enabled:
         return (
-            "APP CAMERA STATE: ON. Live bookshelf frames are streaming. "
-            "Call detect_books_in_frame when shelves are visible, watch for non-book items, "
-            "and guide calibration and slow panning."
+            "APP CAMERA STATE: ON. Live camera frames are streaming. "
+            "Do NOT assume the scene is a bookshelf — wait for or confirm the user's task "
+            "via set_sweep_task ('bookshelf_sweep' vs 'room_measurement'), calibrate first for that task, then sweep."
         )
     return (
-        "APP CAMERA STATE: OFF. Ask the policyholder to tap the Camera button so you can "
-        "begin the bookshelf sweep, or continue discussing items verbally."
+        "APP CAMERA STATE: OFF. Ask the policyholder to tap the Camera button and tell you whether "
+        "they want to do a bookshelf sweep or room dimension measurement."
     )
 
 
@@ -96,8 +82,33 @@ def _string_param(description: str) -> types.Schema:
 
 
 def tool_declarations() -> list[types.Tool]:
-    """Declare the 5 NON_BLOCKING library inventory tools."""
+    """Declare the NON_BLOCKING library and room sweep tools."""
 
+    set_sweep_task = types.FunctionDeclaration(
+        name="set_sweep_task",
+        description=(
+            "Set the active vision task mode requested by the user ('bookshelf_sweep' or "
+            "'room_measurement') before calibrating or sweeping so only the matching vision "
+            "pipeline runs."
+        ),
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                "task": _string_param(
+                    "Task mode: 'bookshelf_sweep' (scan books and shelf items) or 'room_measurement' (measure walls, floor, ceiling without book detection)."
+                ),
+                "goal_note": _string_param(
+                    "Optional note describing what the user wants to measure or scan in this task."
+                ),
+                "start_sweep": types.Schema(
+                    type=types.Type.BOOLEAN,
+                    description="Optional: set true only if user explicitly asked to start sweeping right now (default false so calibration runs first).",
+                ),
+            },
+            required=["task"],
+        ),
+        behavior=types.Behavior.NON_BLOCKING,
+    )
     detect_books = types.FunctionDeclaration(
         name="detect_books_in_frame",
         description=(
@@ -205,6 +216,7 @@ def tool_declarations() -> list[types.Tool]:
     return [
         types.Tool(
             function_declarations=[
+                set_sweep_task,
                 detect_books,
                 calibrate_scale,
                 price_library,
@@ -286,6 +298,12 @@ def summarize_workflow_for_voice(workflow: dict[str, Any]) -> dict[str, Any]:
 
 def tool_headline(name: str, args: dict[str, Any], result: dict[str, Any] | None) -> str:
     """Short human-readable status line for the UI activity feed."""
+    if name == "set_sweep_task":
+        raw_task = str((result or {}).get("sweep_mode") or args.get("task") or "bookshelf_sweep")
+        label = "Room Measurement" if raw_task == "room_measurement" else "Bookshelf Sweep"
+        if result is None:
+            return f"Switching mode to {label}"
+        return f"Mode: {label} (calibrate first, then sweep)"
     if name == "detect_books_in_frame":
         if result is None:
             return "Scanning bookshelf frame"

@@ -35,28 +35,27 @@ FLASH_MODEL_ID = os.getenv("LIBRARY_FLASH_MODEL", "gemini-3.8-flash")
 FALLBACK_FLASH_MODELS = DEFAULT_FALLBACK_FLASH_MODELS
 
 SPINE_DETECTION_PROMPT = """
-You are analyzing a photo of a bookshelf. Identify every book spine visible in this image.
+Inspect this image carefully to check whether real physical book spines are visible.
 
-For EACH book spine, return:
-- raw_text: ALL text you can read on the spine (title, author, publisher, any other text), exactly as it appears
+First rule (CRITICAL): If there are NO real physical books visible in this image (for example: blank walls, rooms, furniture, doors, bags, clothes, storage boxes, toiletries, binders, or empty cupboard panels), immediately return []. NEVER guess or invent generic book titles unless printed text is actually on a physical book spine.
+
+For EACH real book spine clearly visible, return:
+- raw_text: ALL text you can actually read on the spine (title, author, publisher), verbatim
 - bbox: bounding box as {"x": <left edge pixel>, "y": <top edge pixel>, "width": <pixels>, "height": <pixels>}
 - spine_height_px: estimated height of the spine in pixels
 - spine_width_px: estimated width of the spine in pixels
-- confidence: your confidence in the text reading from 0.0 to 1.0
+- confidence: your confidence that this is a real book spine from 0.0 to 1.0
 
 Rules:
-- Include EVERY book spine, even partially visible ones at the edges
-- Look for both vertically and horizontally oriented spines
-- Read ALL text on each spine, not just the title
-- For spines where text is hard to read, still include them with your best guess and lower confidence
+- Only include real physical books (do NOT label folders, boxes, labels, wall patterns, or calibration cards/rulers/banknotes as books)
+- Look for both vertically and horizontally oriented book spines
+- Do NOT invent text on illegible blurs — skip anything that is not clearly a physical book spine
 - Do NOT merge multiple spines into one entry
-- Do NOT skip thin spines
-- IGNORE non-book calibration items held in front of the shelf (credit/debit cards, IDs, banknotes, rulers, measuring tapes, shelf stickers) — ONLY return physical books
 
 Return ONLY a JSON array, no other text. Example:
 [{"raw_text": "THE GREAT GATSBY F. SCOTT FITZGERALD", "bbox": {"x": 120, "y": 50, "width": 35, "height": 400}, "spine_height_px": 400, "spine_width_px": 35, "confidence": 0.9}]
 
-If no book spines are visible, return an empty array: []
+If no real book spines are visible, return: []
 """.strip()
 
 _CLIENT: genai.Client | None = None
@@ -139,13 +138,17 @@ def parse_spines_json(raw_response: str, frame_index: int = 0) -> list[DetectedS
         }
         spine_h = _safe_int(item.get("spine_height_px"), bbox["height"])
         spine_w = _safe_int(item.get("spine_width_px"), bbox["width"])
+        conf = _safe_float(item.get("confidence"))
+        raw_txt = str(item.get("raw_text") or "").strip()
+        if conf > 0.0 and conf < 0.35:
+            continue
         spines.append(
             DetectedSpine(
-                raw_text=str(item.get("raw_text") or "").strip(),
+                raw_text=raw_txt,
                 bbox=bbox,
                 spine_height_px=spine_h,
                 spine_width_px=spine_w,
-                confidence=_safe_float(item.get("confidence")),
+                confidence=conf,
                 frame_index=frame_index,
             )
         )

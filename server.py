@@ -92,7 +92,7 @@ from non_book_detector import NonBookTracker, scan_frames_for_non_books  # noqa:
 from ocr_pipeline import identify_book, identify_books_batch  # noqa: E402
 from pricing import price_book, price_library  # noqa: E402
 from spine_detection import detect_spines  # noqa: E402
-from sweep_manager import SweepManager, SweepPhase, SweepStats  # noqa: E402
+from sweep_manager import SweepManager, SweepPhase, SweepStats, normalize_sweep_mode  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -159,6 +159,7 @@ class IntakeSession:
     room_anchor_frames: list[bytes] = field(default_factory=list)
     shelf_brand: str | None = None
     sweep_active: bool = False
+    sweep_mode: str = "bookshelf_sweep"
     book_tracker: BookTracker = field(default_factory=BookTracker)
     non_book_tracker: NonBookTracker = field(default_factory=NonBookTracker)
     frame_sampler: FrameSampler = field(default_factory=FrameSampler)
@@ -261,6 +262,7 @@ def _total_inventory_value(session: IntakeSession) -> float:
 def _sync_session_inventory(session: IntakeSession) -> None:
     if session.sweep_manager is not None:
         sm = session.sweep_manager
+        session.sweep_mode = sm.sweep_mode
         if sm.calibration is not None:
             session.calibration = sm.calibration
         if sm.room_calibration is not None:
@@ -310,6 +312,7 @@ def _ensure_sweep_manager(
             session.sweep_manager.room_calibration = session.room_calibration
         if session.room_anchor_frames:
             session.sweep_manager.room_anchor_frames = list(session.room_anchor_frames)
+        session.sweep_manager.set_mode(session.sweep_mode)
     else:
         session.sweep_manager.attach_transport(websocket=websocket, send_fn=send_fn)
     return session.sweep_manager
@@ -456,8 +459,10 @@ async def _calibrate_scale(
     if session.last_frame is not None:
         candidate_frames.append(session.last_frame)
     for frame_buf in (
-        list(session.sweep_manager.sweep_frames[-4:]) if session.sweep_manager is not None else []
-    ) + list(session.frame_sampler.stored_frames[-4:]):
+        (list(session.sweep_manager.room_frames[-4:]) if session.sweep_manager is not None else [])
+        + (list(session.sweep_manager.sweep_frames[-4:]) if session.sweep_manager is not None else [])
+        + list(session.frame_sampler.stored_frames[-4:])
+    ):
         if frame_buf not in candidate_frames:
             candidate_frames.append(frame_buf)
 
@@ -550,6 +555,10 @@ async def _calibrate_scale(
 
     session.room_measurements["calibration_method"] = cal.method
     spines_measured, _ = _apply_calibration_to_books(session)
+    if session.sweep_manager is not None:
+        session.sweep_manager.calibration = session.calibration
+        session.sweep_manager.room_calibration = session.room_calibration
+        session.sweep_manager.room_anchor_frames = list(session.room_anchor_frames)
     _sync_session_inventory(session)
     session.revision += 1
 
@@ -570,8 +579,11 @@ async def _measure_room(
 ) -> dict[str, Any]:
     """Calibrate scale if needed, measure all tracked book spines in cm, and estimate room areas."""
     frames = list(session.frame_sampler.stored_frames)
-    if session.sweep_manager is not None and session.sweep_manager.sweep_frames:
-        frames = list(session.sweep_manager.sweep_frames)
+    if session.sweep_manager is not None:
+        if session.sweep_manager.room_frames:
+            frames = list(session.sweep_manager.room_frames)
+        elif session.sweep_manager.sweep_frames:
+            frames = list(session.sweep_manager.sweep_frames)
     if session.last_frame is not None and (not frames or frames[-1] != session.last_frame):
         frames.append(session.last_frame)
 
@@ -613,6 +625,16 @@ async def _measure_room(
         "calibration_method": room_estimate.calibration_method,
         "confidence": room_estimate.confidence,
     }
+    if session.sweep_manager is not None:
+        sm = session.sweep_manager
+        sm.calibration = session.calibration
+        sm.room_calibration = session.room_calibration
+        sm.room_measurements = dict(session.room_measurements)
+        sm.stats.room_floor_area_m2 = room_estimate.floor_area_m2
+        sm.stats.room_wall_area_m2 = room_estimate.wall_area_m2
+        sm.stats.room_ceiling_height_m = room_estimate.ceiling_height_m
+        sm._room_post_done = True
+        sm._room_dirty = False
     _sync_session_inventory(session)
     session.revision += 1
 
@@ -766,6 +788,7 @@ def _ui_state(session: IntakeSession) -> dict[str, Any]:
         "available_models": _available_models_payload(session),
         "model_probe_results": session.model_probe_results,
         "sweep_active": session.sweep_active,
+        "sweep_mode": session.sweep_mode,
         "camera_enabled": session.camera_enabled,
         "book_count": len(session.detected_books),
         "non_book_count": len(session.non_book_items),
@@ -1253,11 +1276,15 @@ async def _generate_claim_packet_for_session(
 async def _start_sweep_session(
     session: IntakeSession,
     *,
+    mode: str | None = None,
     websocket: Any = None,
     send_fn: Any = None,
 ) -> dict[str, Any]:
     """Start live sweep sampling and stats tracking on a session."""
     sm = _ensure_sweep_manager(session, websocket=websocket, send_fn=send_fn)
+    if mode is not None:
+        normalized = sm.set_mode(mode)
+        session.sweep_mode = normalized
     session.sweep_active = True
     session.frame_sampler.start()
     stats = await sm.start_sweep()
@@ -1421,20 +1448,48 @@ async def _serve_live_websocket(
         await publish_tool(entry)
         urgent = False
         try:
-            if name == "detect_books_in_frame":
-                if not sweep_manager.is_sweeping:
-                    await _start_sweep_session(session, websocket=websocket, send_fn=send)
-                if sweep_manager.stats.frames_processed > 0 and session.book_tracker.get_count() > 0:
-                    inventory = session.book_tracker.get_inventory()
+            if name == "set_sweep_task":
+                requested_task = normalize_sweep_mode(str(args.get("task") or "bookshelf_sweep"))
+                session.sweep_mode = requested_task
+                sweep_manager.set_mode(requested_task)
+                session.revision += 1
+                if args.get("start_sweep") and not sweep_manager.is_sweeping:
+                    await _start_sweep_session(session, mode=requested_task, websocket=websocket, send_fn=send)
+                await send({"type": "sweep_mode", "mode": requested_task})
+                await send({"type": "state", "state": _ui_state(session)})
+                if requested_task == "room_measurement":
                     result = {
-                        "books_detected_so_far": sweep_manager.stats.books_detected,
-                        "unique_books": len(inventory),
-                        "total_unique_books": len(inventory),
-                        "latest_books": [b.title for b in inventory[-5:]],
-                        "summary": session.book_tracker.get_summary(),
+                        "sweep_mode": requested_task,
+                        "calibrated": session.room_calibration is not None,
+                        "next_step": "Ask user to show a door frame or describe a wall anchor object with dimensions to calibrate room scale first, then pan the walls.",
                     }
                 else:
-                    result = await _detect_books_in_frame(session)
+                    result = {
+                        "sweep_mode": requested_task,
+                        "calibrated": session.calibration is not None,
+                        "next_step": "Ask user to calibrate shelf scale first (card, ruler, dollar bill, or shelf brand), then pan slowly across the books.",
+                    }
+            elif name == "detect_books_in_frame":
+                if session.sweep_mode == "room_measurement":
+                    result = {
+                        "skipped": True,
+                        "sweep_mode": session.sweep_mode,
+                        "message": "Active mode is room_measurement — spine detection is paused. Call set_sweep_task(task='bookshelf_sweep') if the user wants to scan books.",
+                    }
+                else:
+                    if not sweep_manager.is_sweeping:
+                        await _start_sweep_session(session, websocket=websocket, send_fn=send)
+                    if sweep_manager.stats.frames_processed > 0 and session.book_tracker.get_count() > 0:
+                        inventory = session.book_tracker.get_inventory()
+                        result = {
+                            "books_detected_so_far": sweep_manager.stats.books_detected,
+                            "unique_books": len(inventory),
+                            "total_unique_books": len(inventory),
+                            "latest_books": [b.title for b in inventory[-5:]],
+                            "summary": session.book_tracker.get_summary(),
+                        }
+                    else:
+                        result = await _detect_books_in_frame(session)
             elif name == "calibrate_scale":
                 raw_h = args.get("known_height_cm")
                 raw_w = args.get("known_width_cm")
@@ -1750,8 +1805,35 @@ async def _serve_live_websocket(
 
                         if kind == "control":
                             action = str(message.get("action") or "").strip().lower()
-                            if action == "start_sweep":
-                                await _start_sweep_session(session, websocket=websocket, send_fn=send)
+                            if action == "set_mode":
+                                mode_val = normalize_sweep_mode(message.get("mode"))
+                                session.sweep_mode = mode_val
+                                sweep_manager.set_mode(mode_val)
+                                session.revision += 1
+                                await send({"type": "sweep_mode", "mode": mode_val})
+                                await send({"type": "state", "state": _ui_state(session)})
+                                await live_session.send_client_content(
+                                    turns=types.Content(
+                                        role="user",
+                                        parts=[
+                                            types.Part(
+                                                text=(
+                                                    f"APP TASK MODE SELECTED: {mode_val}. "
+                                                    "Guide calibration first for this plane, then sweep."
+                                                )
+                                            )
+                                        ],
+                                    ),
+                                    turn_complete=False,
+                                )
+                            elif action == "start_sweep":
+                                req_mode = message.get("mode")
+                                await _start_sweep_session(
+                                    session,
+                                    mode=str(req_mode) if req_mode else None,
+                                    websocket=websocket,
+                                    send_fn=send,
+                                )
                                 await send(_inventory_payload(session))
                                 await send({"type": "state", "state": _ui_state(session)})
                             elif action == "stop_sweep":

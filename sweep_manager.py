@@ -43,11 +43,24 @@ class SweepPhase(Enum):
     ERROR = "error"
 
 
+VALID_SWEEP_MODES = ("bookshelf_sweep", "room_measurement")
+
+
+def normalize_sweep_mode(mode: str | None) -> str:
+    cleaned = (mode or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if cleaned in {"room", "room_measurement", "room_measurements", "room_dimensions", "measure_room"}:
+        return "room_measurement"
+    if cleaned in {"bookshelf", "bookshelf_sweep", "shelf", "books", "book_sweep"}:
+        return "bookshelf_sweep"
+    return "bookshelf_sweep"
+
+
 @dataclass
 class SweepStats:
     """Real-time statistics updated throughout the live sweep."""
 
     phase: SweepPhase = SweepPhase.IDLE
+    sweep_mode: str = "bookshelf_sweep"
     frames_captured: int = 0
     frames_processed: int = 0
     books_detected: int = 0
@@ -75,6 +88,7 @@ class SweepStats:
     def to_dict(self) -> dict[str, Any]:
         return {
             "phase": self.phase.value,
+            "sweep_mode": self.sweep_mode,
             "frames_captured": self.frames_captured,
             "frames_processed": self.frames_processed,
             "books_detected": self.books_detected,
@@ -143,12 +157,15 @@ class SweepManager:
         self.max_stored_frames = max_stored_frames
 
         self.stats = SweepStats()
+        self.sweep_mode: str = "bookshelf_sweep"
         self.calibration: ScaleCalibration | None = None
         self.room_calibration: ScaleCalibration | None = None
         self.room_anchor_frames: list[bytes] = []
         self.room_measurements: dict[str, Any] = {}
         self.pricing_result: dict[str, Any] = {}
         self.sweep_frames: list[bytes] = []
+        self.shelf_frames: list[bytes] = []
+        self.room_frames: list[bytes] = []
         self.calibration_frames: list[bytes] = []
         self.non_book_frames_scanned: int = 0
         self._claim_packet: dict[str, Any] | None = None
@@ -160,6 +177,10 @@ class SweepManager:
         self._sweep_active = False
         self._stopping = False
         self._frame_counter = 0
+        self._shelf_dirty = False
+        self._room_dirty = False
+        self._shelf_post_done = False
+        self._room_post_done = False
 
     @property
     def is_sweeping(self) -> bool:
@@ -200,8 +221,17 @@ class SweepManager:
         if self._on_state_sync is not None:
             self._on_state_sync()
 
-    async def start_sweep(self) -> dict[str, Any]:
+    def set_mode(self, mode: str) -> str:
+        normalized = normalize_sweep_mode(mode)
+        self.sweep_mode = normalized
+        self.stats.sweep_mode = normalized
+        self._sync()
+        return normalized
+
+    async def start_sweep(self, mode: str | None = None) -> dict[str, Any]:
         """Transition into SWEEPING and start periodic stats broadcasts."""
+        if mode is not None:
+            self.set_mode(mode)
         if self._sweep_active and self.stats.phase == SweepPhase.SWEEPING:
             return self.stats.to_dict()
 
@@ -264,20 +294,38 @@ class SweepManager:
             await asyncio.gather(*self._processing_tasks, return_exceptions=True)
 
     async def process_frame(self, frame_bytes: bytes) -> asyncio.Task[None]:
-        """Queue a single captured camera frame for background spine/OCR processing."""
+        """Queue a single captured camera frame for mode-specific background processing."""
         self.stats.frames_captured += 1
         self._frame_counter += 1
         frame_index = self._frame_counter
-        if len(self.sweep_frames) >= self.max_stored_frames:
-            self.sweep_frames.pop(0)
-        self.sweep_frames.append(frame_bytes)
+        mode = self.sweep_mode
+        if mode == "room_measurement":
+            self._room_dirty = True
+            if len(self.room_frames) >= self.max_stored_frames:
+                self.room_frames.pop(0)
+            self.room_frames.append(frame_bytes)
+        else:
+            self._shelf_dirty = True
+            if len(self.shelf_frames) >= self.max_stored_frames:
+                self.shelf_frames.pop(0)
+            self.shelf_frames.append(frame_bytes)
+            if len(self.sweep_frames) >= self.max_stored_frames:
+                self.sweep_frames.pop(0)
+            self.sweep_frames.append(frame_bytes)
 
-        task = asyncio.create_task(self._process_single_frame(frame_bytes, frame_index))
+        task = asyncio.create_task(self._process_single_frame(frame_bytes, frame_index, mode=mode))
         self._processing_tasks.add(task)
         task.add_done_callback(self._processing_tasks.discard)
         return task
 
-    async def _process_single_frame(self, frame_bytes: bytes, frame_index: int) -> None:
+    async def _process_single_frame(
+        self, frame_bytes: bytes, frame_index: int, *, mode: str = "bookshelf_sweep"
+    ) -> None:
+        if mode == "room_measurement":
+            self.stats.frames_processed += 1
+            self._sync()
+            return
+
         async with self._frame_semaphore:
             try:
                 model_id = self._active_model()
@@ -346,121 +394,154 @@ class SweepManager:
         shelf_brand = self._shelf_brand_fn() if self._shelf_brand_fn else None
 
         try:
-            recent_frames = self.sweep_frames[-10:]
-            if self.calibration is None:
-                self.calibration = await _call_with_optional_model(
-                    auto_calibrate,
-                    recent_frames,
-                    shelf_brand=shelf_brand,
-                    model_id=model_id,
-                    client=client,
+            has_shelf_frames = bool(self.shelf_frames or self.sweep_frames)
+            has_books = bool(self.book_tracker.get_inventory())
+            run_shelf_calc = self._shelf_dirty or (
+                not self._shelf_post_done and (has_shelf_frames or has_books)
+            )
+            run_room_calc = self._room_dirty or (
+                not self._room_post_done
+                and not self.room_measurements
+                and (bool(self.room_frames or self.room_anchor_frames) or has_shelf_frames)
+            )
+
+            shelf_recent = (self.shelf_frames or self.sweep_frames)[-10:]
+            books_measured = 0
+            if run_shelf_calc:
+                if self.calibration is None and shelf_recent:
+                    self.calibration = await _call_with_optional_model(
+                        auto_calibrate,
+                        shelf_recent,
+                        shelf_brand=shelf_brand,
+                        model_id=model_id,
+                        client=client,
+                    )
+
+                if self.calibration is not None:
+                    self.stats.calibration_method = self.calibration.method
+                    self.stats.calibration_confidence = self.calibration.confidence
+                    books_measured = self._measure_inventory_with_calibration(self.calibration)
+            elif self.calibration is not None and has_books:
+                books_measured = sum(
+                    1 for b in self.book_tracker.get_inventory() if b.spine_height_cm is not None
                 )
 
-            if self.calibration is not None:
-                self.stats.calibration_method = self.calibration.method
-                self.stats.calibration_confidence = self.calibration.confidence
-                books_measured = self._measure_inventory_with_calibration(self.calibration)
-            else:
-                books_measured = 0
+            room_recent = (self.room_frames or self.shelf_frames or self.sweep_frames)[-10:]
+            if run_room_calc:
+                if self.room_calibration is None and self.room_frames:
+                    self.room_calibration = await _call_with_optional_model(
+                        auto_calibrate,
+                        self.room_frames[-10:],
+                        shelf_brand=None,
+                        model_id=model_id,
+                        client=client,
+                    )
 
-            room_cal = self.room_calibration or self.calibration
-            if room_cal is not None:
-                anchor_list = self.room_anchor_frames[-3:]
-                room_frames = anchor_list + [
-                    frame for frame in recent_frames if frame not in anchor_list
-                ]
-                room_est = await _call_with_optional_model(
-                    estimate_room_surfaces,
-                    room_frames[-10:],
-                    room_cal,
-                    model_id=model_id,
-                    client=client,
-                )
-                self.room_measurements = {
-                    "floor_area_m2": room_est.floor_area_m2,
-                    "wall_area_m2": room_est.wall_area_m2,
-                    "room_width_m": room_est.room_width_m,
-                    "room_depth_m": room_est.room_depth_m,
-                    "ceiling_height_m": room_est.ceiling_height_m,
-                    "wall_count": room_est.wall_count,
-                    "calibration_method": room_est.calibration_method,
-                    "confidence": room_est.confidence,
-                }
-                self.stats.room_floor_area_m2 = room_est.floor_area_m2
-                self.stats.room_wall_area_m2 = room_est.wall_area_m2
-                self.stats.room_ceiling_height_m = room_est.ceiling_height_m
-                reported_cal = self.calibration or room_cal
-
-                await self._emit(
-                    {
-                        "type": "measurement_update",
-                        "data": {
-                            "calibration": {
-                                "method": reported_cal.method,
-                                "pixels_per_cm": reported_cal.pixels_per_cm,
-                                "confidence": reported_cal.confidence,
-                                "reference_description": reported_cal.reference_description,
-                            },
-                            "room": self.room_measurements,
-                            "books_measured": books_measured,
-                        },
+                room_cal = self.room_calibration or self.calibration
+                if room_cal is not None:
+                    anchor_list = self.room_anchor_frames[-3:]
+                    room_frames = anchor_list + [
+                        frame for frame in room_recent if frame not in anchor_list
+                    ]
+                    room_est = await _call_with_optional_model(
+                        estimate_room_surfaces,
+                        room_frames[-10:],
+                        room_cal,
+                        model_id=model_id,
+                        client=client,
+                    )
+                    self.room_measurements = {
+                        "floor_area_m2": room_est.floor_area_m2,
+                        "wall_area_m2": room_est.wall_area_m2,
+                        "room_width_m": room_est.room_width_m,
+                        "room_depth_m": room_est.room_depth_m,
+                        "ceiling_height_m": room_est.ceiling_height_m,
+                        "wall_count": room_est.wall_count,
+                        "calibration_method": room_est.calibration_method,
+                        "confidence": room_est.confidence,
                     }
-                )
+                    self.stats.room_floor_area_m2 = room_est.floor_area_m2
+                    self.stats.room_wall_area_m2 = room_est.wall_area_m2
+                    self.stats.room_ceiling_height_m = room_est.ceiling_height_m
+                    reported_cal = self.calibration or room_cal
+
+                    await self._emit(
+                        {
+                            "type": "measurement_update",
+                            "data": {
+                                "calibration": {
+                                    "method": reported_cal.method,
+                                    "pixels_per_cm": reported_cal.pixels_per_cm,
+                                    "confidence": reported_cal.confidence,
+                                    "reference_description": reported_cal.reference_description,
+                                },
+                                "room": self.room_measurements,
+                                "books_measured": books_measured,
+                            },
+                        }
+                    )
+                self._room_dirty = False
+                self._room_post_done = True
 
             inventory = self.book_tracker.get_inventory()
             self.stats.unique_books = len(inventory)
 
-            books_for_pricing = [
-                {
-                    "book_id": book.book_id,
-                    "title": book.title,
-                    "author": book.author,
-                    "isbn": book.isbn,
-                    "spine_height_cm": book.spine_height_cm,
-                    "spine_width_cm": book.spine_width_cm,
-                }
-                for book in inventory
-            ]
+            if run_shelf_calc:
+                books_for_pricing = [
+                    {
+                        "book_id": book.book_id,
+                        "title": book.title,
+                        "author": book.author,
+                        "isbn": book.isbn,
+                        "spine_height_cm": book.spine_height_cm,
+                        "spine_width_cm": book.spine_width_cm,
+                    }
+                    for book in inventory
+                ]
 
-            if books_for_pricing:
-                pricing_result = await price_library(books_for_pricing)
-                self.pricing_result = pricing_result
-                self.stats.books_priced = int(pricing_result.get("books_priced", 0))
-                self.stats.books_api_priced = int(pricing_result.get("books_api_priced", 0))
-                self.stats.books_estimated = int(pricing_result.get("books_estimated", 0))
-                self.stats.total_value = float(pricing_result.get("total_value", 0.0))
+                if books_for_pricing:
+                    pricing_result = await price_library(books_for_pricing)
+                    self.pricing_result = pricing_result
+                    self.stats.books_priced = int(pricing_result.get("books_priced", 0))
+                    self.stats.books_api_priced = int(pricing_result.get("books_api_priced", 0))
+                    self.stats.books_estimated = int(pricing_result.get("books_estimated", 0))
+                    self.stats.total_value = float(pricing_result.get("total_value", 0.0))
 
-                for price_info in pricing_result.get("prices", []):
-                    target_id = price_info.get("book_id")
-                    if target_id:
-                        self.book_tracker.update_price(
-                            book_id=str(target_id),
-                            price=float(price_info.get("price") or 0.0),
-                            currency=str(price_info.get("currency") or "USD"),
-                            source=str(price_info.get("source") or "estimated"),
-                            source_url=str(price_info.get("source_url") or ""),
-                            isbn=price_info.get("isbn"),
-                            retrieved_at=str(price_info.get("retrieved_at") or ""),
-                            confidence=float(price_info.get("confidence") or 0.0),
+                    for price_info in pricing_result.get("prices", []):
+                        target_id = price_info.get("book_id")
+                        if target_id:
+                            self.book_tracker.update_price(
+                                book_id=str(target_id),
+                                price=float(price_info.get("price") or 0.0),
+                                currency=str(price_info.get("currency") or "USD"),
+                                source=str(price_info.get("source") or "estimated"),
+                                source_url=str(price_info.get("source_url") or ""),
+                                isbn=price_info.get("isbn"),
+                                retrieved_at=str(price_info.get("retrieved_at") or ""),
+                                confidence=float(price_info.get("confidence") or 0.0),
+                            )
+
+                    await self._send_pricing_update(pricing_result)
+
+                # Scan sampled shelf frames ONLY (never room-measurement wall frames)
+                shelf_scan_frames = self.shelf_frames or self.sweep_frames
+                if shelf_scan_frames:
+                    try:
+                        nb_res = await _call_with_optional_model(
+                            scan_frames_for_non_books,
+                            shelf_scan_frames,
+                            self.non_book_tracker,
+                            model_id=model_id,
+                            client=client,
                         )
+                        self.non_book_frames_scanned = int(nb_res.get("frames_scanned", 0))
+                        logger.info("Non-book post-sweep scan: %s", nb_res)
+                    except Exception as exc:
+                        logger.warning("Non-book post-sweep scan skipped due to error: %s", exc)
+                        self.stats.errors.append(f"Non-book scan: {exc}")
 
-                await self._send_pricing_update(pricing_result)
-
-            # Scan sampled sweep frames for non-book shelf items (every 5th frame)
-            if self.sweep_frames:
-                try:
-                    nb_res = await _call_with_optional_model(
-                        scan_frames_for_non_books,
-                        self.sweep_frames,
-                        self.non_book_tracker,
-                        model_id=model_id,
-                        client=client,
-                    )
-                    self.non_book_frames_scanned = int(nb_res.get("frames_scanned", 0))
-                    logger.info("Non-book post-sweep scan: %s", nb_res)
-                except Exception as exc:
-                    logger.warning("Non-book post-sweep scan skipped due to error: %s", exc)
-                    self.stats.errors.append(f"Non-book scan: {exc}")
+                self._shelf_dirty = False
+                self._shelf_post_done = True
 
             # Validate & assemble claim packet
             from claim_packet import generate_claim_packet, generate_voice_summary, validate_inventory
@@ -622,4 +703,10 @@ class SweepManager:
             pass
 
 
-__all__ = ["SweepManager", "SweepPhase", "SweepStats"]
+__all__ = [
+    "SweepManager",
+    "SweepPhase",
+    "SweepStats",
+    "VALID_SWEEP_MODES",
+    "normalize_sweep_mode",
+]

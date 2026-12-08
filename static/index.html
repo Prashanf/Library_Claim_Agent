@@ -125,13 +125,42 @@
               </button>
             </div>
 
+            <div
+              id="taskModeToolbar"
+              class="task-mode-toolbar"
+              role="toolbar"
+              focusgroup="toolbar wrap"
+              aria-label="Sweep task mode"
+            >
+              <div class="task-mode-group" role="group" aria-label="Task">
+                <button
+                  id="modeBooksBtn"
+                  class="mode-toggle-btn"
+                  type="button"
+                  data-mode="bookshelf_sweep"
+                  aria-pressed="true"
+                >
+                  Bookshelf Sweep
+                </button>
+                <button
+                  id="modeRoomBtn"
+                  class="mode-toggle-btn"
+                  type="button"
+                  data-mode="room_measurement"
+                  aria-pressed="false"
+                >
+                  Room Measure
+                </button>
+              </div>
+            </div>
+
             <div class="sweep-action-row">
               <button
                 id="sweepBtn"
                 class="sweep-action-btn sweep-idle"
                 type="button"
               >
-                <span id="sweepBtnText">Begin Sweep</span>
+                <span id="sweepBtnText">Begin Shelf Sweep</span>
               </button>
               <button
                 id="mobileInventoryBtn"

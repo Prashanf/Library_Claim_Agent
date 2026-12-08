@@ -24,6 +24,9 @@ const callStatusEl = document.querySelector("#callStatus");
 const sweepBadgeEl = document.querySelector("#sweepBadge");
 const sweepBtn = document.querySelector("#sweepBtn");
 const sweepBtnText = document.querySelector("#sweepBtnText");
+const taskModeToolbar = document.querySelector("#taskModeToolbar");
+const modeBooksBtn = document.querySelector("#modeBooksBtn");
+const modeRoomBtn = document.querySelector("#modeRoomBtn");
 const sweepDotEl = document.querySelector("#sweepDot");
 const sweepPhaseLabelEl = document.querySelector("#sweepPhaseLabel");
 const sweepTimerEl = document.querySelector("#sweepTimer");
@@ -112,7 +115,8 @@ let state = {
   room_measurements: {},
   calibration: null,
   sweep_active: false,
-  sweep_stats: { phase: "idle", elapsed_seconds: 0 },
+  sweep_mode: "bookshelf_sweep",
+  sweep_stats: { phase: "idle", sweep_mode: "bookshelf_sweep", elapsed_seconds: 0 },
   sweep_complete_data: null,
   latest_packet: null,
   packet_ready: false,
@@ -127,6 +131,7 @@ let state = {
 };
 
 const toolLabels = {
+  set_sweep_task: "Task mode",
   detect_books_in_frame: "Spine detector",
   calibrate_scale: "Calibration",
   price_library: "Pricing",
@@ -268,20 +273,26 @@ function renderSweepControls() {
     overlayTotalValueEl.textContent = formatMoney(totalVal);
   }
 
+  const activeMode = stats.sweep_mode || state.sweep_mode || "bookshelf_sweep";
+  const isRoomMode = activeMode === "room_measurement";
+  if (modeBooksBtn) modeBooksBtn.setAttribute("aria-pressed", String(!isRoomMode));
+  if (modeRoomBtn) modeRoomBtn.setAttribute("aria-pressed", String(isRoomMode));
+
   if (sweepDotEl) {
     sweepDotEl.className = `sweep-dot ${phase}`;
   }
   if (sweepPhaseLabelEl) {
+    const modeTag = isRoomMode ? "Room" : "Bookshelf";
     const labels = {
-      idle: "Ready",
+      idle: `Ready · ${modeTag}`,
       greeting: "Greeting",
       calibrating: "Calibrating",
-      sweeping: "Sweeping",
-      processing: "Pricing & Measuring",
+      sweeping: isRoomMode ? "Measuring Room" : "Sweeping Books",
+      processing: isRoomMode ? "Calculating Room" : "Pricing & Measuring",
       complete: "Complete",
       error: "Attention",
     };
-    sweepPhaseLabelEl.textContent = labels[phase] || "Ready";
+    sweepPhaseLabelEl.textContent = labels[phase] || `Ready · ${modeTag}`;
   }
 
   if (phase === "sweeping") {
@@ -304,11 +315,11 @@ function renderSweepControls() {
     } else if (phase === "complete") {
       sweepBtn.disabled = false;
       sweepBtn.className = "sweep-action-btn sweep-idle";
-      sweepBtnText.textContent = "Resume Sweep";
+      sweepBtnText.textContent = isRoomMode ? "Resume Room Scan" : "Resume Sweep";
     } else {
       sweepBtn.disabled = false;
       sweepBtn.className = "sweep-action-btn sweep-idle";
-      sweepBtnText.textContent = "Begin Sweep";
+      sweepBtnText.textContent = isRoomMode ? "Begin Room Scan" : "Begin Shelf Sweep";
     }
   }
 
@@ -765,9 +776,16 @@ function connectLive() {
         applyToolEvent(message);
       } else if (message.type === "inventory_update") {
         handleInventoryUpdate(message);
+      } else if (message.type === "sweep_mode") {
+        const nextMode = message.mode || "bookshelf_sweep";
+        setState({
+          sweep_mode: nextMode,
+          sweep_stats: { ...(state.sweep_stats || {}), sweep_mode: nextMode },
+        });
       } else if (message.type === "sweep_stats") {
         const stats = message.data || {};
         setState({
+          sweep_mode: stats.sweep_mode || state.sweep_mode,
           sweep_stats: stats,
           sweep_active: stats.phase === "sweeping",
           book_count: stats.unique_books ?? state.book_count,
@@ -834,11 +852,25 @@ function connectLive() {
         });
       } else if (message.type === "measurement_update") {
         const data = message.data || {};
+        const nextRoom = data.room
+          ? {
+              ...(state.room_measurements || {}),
+              ...data.room,
+              calibration_method: data.calibration?.method || state.room_measurements?.calibration_method,
+            }
+          : state.room_measurements;
+        const nextComplete =
+          state.sweep_complete_data && data.room?.floor_area_m2 != null
+            ? {
+                ...state.sweep_complete_data,
+                floor_area_m2: data.room.floor_area_m2,
+                wall_area_m2: data.room.wall_area_m2 ?? state.sweep_complete_data.wall_area_m2,
+              }
+            : state.sweep_complete_data;
         setState({
           calibration: data.calibration !== undefined ? data.calibration : state.calibration,
-          room_measurements: data.room
-            ? { ...(state.room_measurements || {}), ...data.room, calibration_method: data.calibration?.method || state.room_measurements?.calibration_method }
-            : state.room_measurements,
+          room_measurements: nextRoom,
+          sweep_complete_data: nextComplete,
         });
       } else if (message.type === "state") {
         setState(message.state || {});
@@ -1193,12 +1225,14 @@ async function toggleSweep() {
         await startCamera();
       }
       if (!liveSocket || liveSocket.readyState !== WebSocket.OPEN) return;
-      liveSocket.send(JSON.stringify({ type: "control", action: "start_sweep" }));
+      const mode = state.sweep_mode || "bookshelf_sweep";
+      liveSocket.send(JSON.stringify({ type: "control", action: "start_sweep", mode }));
       startLocalSweepTimer(0);
       setState({
         sweep_active: true,
+        sweep_mode: mode,
         sweep_complete_data: null,
-        sweep_stats: { ...(state.sweep_stats || {}), phase: "sweeping", elapsed_seconds: 0 },
+        sweep_stats: { ...(state.sweep_stats || {}), phase: "sweeping", sweep_mode: mode, elapsed_seconds: 0 },
       });
     } else {
       if (!liveSocket || liveSocket.readyState !== WebSocket.OPEN) return;
@@ -1212,6 +1246,44 @@ async function toggleSweep() {
   } catch (error) {
     appendSystem(`Sweep action failed: ${error.message}`);
   }
+}
+
+async function selectSweepMode(mode) {
+  const nextMode = mode === "room_measurement" ? "room_measurement" : "bookshelf_sweep";
+  setState({
+    sweep_mode: nextMode,
+    sweep_stats: { ...(state.sweep_stats || {}), sweep_mode: nextMode },
+  });
+  if (liveSocket && liveSocket.readyState === WebSocket.OPEN) {
+    liveSocket.send(JSON.stringify({ type: "control", action: "set_mode", mode: nextMode }));
+  }
+}
+
+modeBooksBtn?.addEventListener("click", () => selectSweepMode("bookshelf_sweep"));
+modeRoomBtn?.addEventListener("click", () => selectSweepMode("room_measurement"));
+
+if (taskModeToolbar && !("focusGroup" in HTMLElement.prototype)) {
+  const toolbarButtons = [modeBooksBtn, modeRoomBtn].filter(Boolean);
+  toolbarButtons.forEach((btn, idx) => (btn.tabIndex = idx === 0 ? 0 : -1));
+  taskModeToolbar.addEventListener("focusin", ({ target }) => {
+    if (toolbarButtons.includes(target)) {
+      toolbarButtons.forEach((btn) => (btn.tabIndex = btn === target ? 0 : -1));
+    }
+  });
+  taskModeToolbar.addEventListener("keydown", (event) => {
+    const idx = toolbarButtons.indexOf(document.activeElement);
+    if (idx === -1) return;
+    const rtl = getComputedStyle(taskModeToolbar).direction === "rtl";
+    let nextIdx = null;
+    if (event.key === "ArrowRight") nextIdx = (idx + (rtl ? -1 : 1) + toolbarButtons.length) % toolbarButtons.length;
+    else if (event.key === "ArrowLeft") nextIdx = (idx + (rtl ? 1 : -1) + toolbarButtons.length) % toolbarButtons.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = toolbarButtons.length - 1;
+    if (nextIdx !== null) {
+      event.preventDefault();
+      toolbarButtons[nextIdx].focus();
+    }
+  });
 }
 
 micButton.addEventListener("click", () => (isRecording ? stopLiveVoice() : startLiveVoice()));
