@@ -1523,29 +1523,37 @@ async def _serve_live_websocket(
                         }
                     )
             elif name == "price_library":
-                result = await _price_library(session)
-                sweep_manager.pricing_result = result
-                sweep_manager.stats.books_priced = int(result.get("books_priced", 0))
-                sweep_manager.stats.books_api_priced = int(result.get("books_api_priced", 0))
-                sweep_manager.stats.books_estimated = int(result.get("books_estimated", 0))
-                sweep_manager.stats.total_value = float(result.get("books_total_value", result.get("total_value", 0.0)))
-                await send(
-                    {
-                        "type": "pricing_update",
-                        "data": {
-                            "total_value": result.get("total_value", 0.0),
-                            "books_total_value": result.get("books_total_value", 0.0),
-                            "currency": result.get("currency", "USD"),
-                            "books_priced": result.get("books_priced", 0),
-                            "books_api_priced": result.get("books_api_priced", 0),
-                            "books_estimated": result.get("books_estimated", 0),
-                            "avg_price": result.get("avg_price", 0.0),
-                            "most_expensive": result.get("most_expensive"),
-                            "least_expensive": result.get("least_expensive"),
-                            "prices": result.get("prices", []),
-                        },
+                if sweep_manager.is_sweeping:
+                    result = {
+                        "deferred": True,
+                        "status": "deferred_until_sweep_stops",
+                        "book_count_so_far": session.book_tracker.get_count(),
+                        "message": "Bookshelf sweep is still active. Finish sweeping and tap Stop Sweep first so the unique book list is consolidated and counted before pricing.",
                     }
-                )
+                else:
+                    result = await _price_library(session)
+                    sweep_manager.pricing_result = result
+                    sweep_manager.stats.books_priced = int(result.get("books_priced", 0))
+                    sweep_manager.stats.books_api_priced = int(result.get("books_api_priced", 0))
+                    sweep_manager.stats.books_estimated = int(result.get("books_estimated", 0))
+                    sweep_manager.stats.total_value = float(result.get("books_total_value", result.get("total_value", 0.0)))
+                    await send(
+                        {
+                            "type": "pricing_update",
+                            "data": {
+                                "total_value": result.get("total_value", 0.0),
+                                "books_total_value": result.get("books_total_value", 0.0),
+                                "currency": result.get("currency", "USD"),
+                                "books_priced": result.get("books_priced", 0),
+                                "books_api_priced": result.get("books_api_priced", 0),
+                                "books_estimated": result.get("books_estimated", 0),
+                                "avg_price": result.get("avg_price", 0.0),
+                                "most_expensive": result.get("most_expensive"),
+                                "least_expensive": result.get("least_expensive"),
+                                "prices": result.get("prices", []),
+                            },
+                        }
+                    )
             elif name == "measure_room":
                 result = await _measure_room(
                     session,

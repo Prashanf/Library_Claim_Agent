@@ -53,7 +53,8 @@ For EACH task, follow `Select Task -> Calibrate First -> Sweep`:
    - In `room_measurement` mode: Once wall calibration is done (or skipped), ask the user for a slow 360-degree / multi-wall pan across 2-3 walls and corners (floor to ceiling) for 6-8 seconds, then call `measure_room` and report `room_width_m`, `room_depth_m`, `ceiling_height_m`, `floor_area_m2`, and `wall_area_m2`.
    - Users can switch modes anytime mid-session (e.g., finishing books then saying "now let's measure room dimensions") — call `set_sweep_task` and repeat Calibrate -> Sweep for the new task.
 4. Post-sweep pricing & Final Claim Packet:
-   - If books were scanned, call `price_library` in the background and summarize totals & sources (`Google Books`, `Open Library`, or spine-dimension estimate).
+   - Never call `price_library` mid-sweep while frames are still streaming; first stop/finish the sweep so duplicate detections are consolidated and final unique books are counted.
+   - Once the sweep stops, pricing runs automatically (or you can call `price_library` afterward) and summarize totals & sources (`Google Books`, `Open Library`, or spine-dimension estimate).
    - Call `generate_claim_packet` when ready to compile `claim_packet.json` and read its `voice_summary`.
 
 Important rules:
@@ -120,8 +121,8 @@ def tool_declarations() -> list[types.Tool]:
     price_library = types.FunctionDeclaration(
         name="price_library",
         description=(
-            "Look up ISBNs and retrievable replacement prices for all detected books in the "
-            "current session."
+            "Look up ISBNs and retrievable replacement prices for the final consolidated list of "
+            "unique detected books AFTER the bookshelf sweep has stopped."
         ),
         behavior=types.Behavior.NON_BLOCKING,
     )

@@ -305,6 +305,81 @@ async def identify_books_batch(
     return results
 
 
+RECONCILE_LIST_PROMPT = """
+These candidate book entries were collected across overlapping video frames of the SAME bookshelf sweep.
+Clean and consolidate duplicate reads of the same physical book BEFORE final counting and pricing.
+
+Candidate entries:
+{items_json}
+
+Return a JSON array of unique physical books, where each object has:
+- canonical_title: clean, properly capitalized canonical book title
+- canonical_author: clean author name(s), or null if unknown
+- source_indices: array of integer `index` values from the input list that refer to this exact same physical book
+- confidence: float from 0.0 to 1.0
+
+Merge rules:
+- MERGE entries when they are clearly the same physical book read slightly differently across frames:
+  - Co-authors split across frames (combine them, e.g., "Shiv Aroor and Rahul Singh")
+  - Minor author OCR typos on the same title (e.g., "Kaniyed" vs "Kanetkar", or Weir vs Thomas on "Thomas' Calculus")
+  - Slight OCR misspellings of the same spine (e.g., "Raagav" or "Kaavan" for "Raavan")
+  - Hindi / Devanagari OCR spelling variations of the same title
+  - Shortened title vs full title of the same book (e.g., "Complex Variable" and "A Textbook of Functions of a Complex Variable" by the same author)
+- DO NOT merge genuinely distinct books or different subjects (e.g., Physics vs Chemistry, Algebra vs Calculus, Volume 1 vs Volume 2).
+- Every input index from 0 to N-1 MUST appear in exactly one group's `source_indices`.
+
+Return ONLY the JSON array, no other text.
+""".strip()
+
+
+async def reconcile_book_list(
+    books: list[Any],
+    *,
+    model_id: str | None = None,
+    client: genai.Client | None = None,
+) -> list[dict[str, Any]] | None:
+    """Run one single batched Gemini Flash pass to merge duplicate OCR entries across frames."""
+    if len(books) < 2:
+        return None
+
+    items = []
+    for idx, b in enumerate(books):
+        title = getattr(b, "title", None) if not isinstance(b, dict) else b.get("title")
+        author = getattr(b, "author", None) if not isinstance(b, dict) else b.get("author")
+        raw_texts = getattr(b, "raw_texts", None) if not isinstance(b, dict) else b.get("raw_texts")
+        times_seen = getattr(b, "times_seen", 1) if not isinstance(b, dict) else b.get("times_seen", 1)
+        items.append(
+            {
+                "index": idx,
+                "title": str(title or ""),
+                "author": author,
+                "raw_texts": list(raw_texts or [])[:3],
+                "times_seen": int(times_seen or 1),
+            }
+        )
+
+    prompt = RECONCILE_LIST_PROMPT.format(
+        items_json=json.dumps(items, ensure_ascii=False),
+    )
+    try:
+        raw_resp = await _generate_json(prompt, client, model_id=model_id)
+    except Exception as exc:
+        logger.warning("Book list reconciliation skipped (%s)", type(exc).__name__)
+        return None
+
+    cleaned = _strip_markdown_fences(raw_resp)
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        logger.warning("Malformed JSON from book list reconciliation")
+        return None
+
+    if not isinstance(parsed, list):
+        return None
+    valid = [entry for entry in parsed if isinstance(entry, dict) and isinstance(entry.get("source_indices"), list)]
+    return valid or None
+
+
 __all__ = [
     "BookIdentification",
     "FLASH_MODEL_ID",
@@ -314,4 +389,5 @@ __all__ = [
     "identify_book",
     "identify_books_batch",
     "parse_identification_json",
+    "reconcile_book_list",
 ]

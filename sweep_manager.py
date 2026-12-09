@@ -24,7 +24,7 @@ from typing import Any, Awaitable, Callable
 from book_tracker import BookTracker
 from measurement import ScaleCalibration, auto_calibrate, estimate_room_surfaces, measure_spines
 from non_book_detector import NonBookTracker, scan_frames_for_non_books
-from ocr_pipeline import identify_books_batch
+from ocr_pipeline import identify_books_batch, reconcile_book_list
 from pricing import price_library
 from spine_detection import detect_spines
 
@@ -408,6 +408,25 @@ class SweepManager:
             shelf_recent = (self.shelf_frames or self.sweep_frames)[-10:]
             books_measured = 0
             if run_shelf_calc:
+                # Consolidate & deduplicate collected candidate books BEFORE counting and pricing
+                raw_inventory = self.book_tracker.get_inventory()
+                if len(raw_inventory) >= 2:
+                    try:
+                        groups = await _call_with_optional_model(
+                            reconcile_book_list,
+                            raw_inventory,
+                            model_id=model_id,
+                            client=client,
+                        )
+                        if groups:
+                            merged_away = self.book_tracker.apply_reconciliation(groups)
+                            if merged_away > 0:
+                                self.stats.unique_books = self.book_tracker.get_count()
+                                self._sync()
+                                await self._send_inventory_update()
+                    except Exception as exc:
+                        logger.warning("Book list reconciliation error skipped: %s", exc)
+
                 if self.calibration is None and shelf_recent:
                     self.calibration = await _call_with_optional_model(
                         auto_calibrate,

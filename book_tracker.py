@@ -158,7 +158,9 @@ class BookTracker:
         best_score: tuple[float, float] = (-1.0, -1.0)
         new_author_tokens = _author_tokens(author)
 
+        norm_query = _normalize_text(title)
         for candidate in self.books:
+            title_sim = self._similarity(title, candidate.title)
             author_sim = 0.0
             shared_author = False
             both_have_authors = bool(author and candidate.author)
@@ -168,11 +170,12 @@ class BookTracker:
                 shared_author = bool(new_author_tokens and cand_tokens and (new_author_tokens & cand_tokens))
                 if shared_author:
                     author_sim = max(author_sim, 0.72)
-                # Clearly different known authors should never merge on a short similar title.
-                if author_sim < 0.55 and not shared_author:
+                near_exact_long_title = len(norm_query) >= 12 and title_sim >= 0.90
+                # Different known authors shouldn't merge on short/ambiguous titles,
+                # unless the long full title itself is near-identical (handles co-author splits & author OCR typos).
+                if author_sim < 0.55 and not shared_author and not near_exact_long_title:
                     continue
 
-            title_sim = self._similarity(title, candidate.title)
             subset_with_author = (
                 both_have_authors
                 and (author_sim >= 0.65 or shared_author)
@@ -313,6 +316,116 @@ class BookTracker:
                 book.price_confidence = confidence
                 return True
         return False
+
+    def apply_reconciliation(self, groups: list[dict[str, Any]]) -> int:
+        """
+        Consolidate duplicate candidate books into canonical entries after sweep completion.
+
+        Preserves every ungrouped book so nothing is ever lost, sums times_seen, unions
+        frame_indices and raw_texts, and renumbers book_001..book_NNN cleanly.
+        """
+        current = self.get_inventory()
+        before_count = len(current)
+        if before_count <= 1 or not groups:
+            return 0
+
+        used_indices: set[int] = set()
+        merged_books: list[TrackedBook] = []
+
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            raw_indices = group.get("source_indices")
+            if not isinstance(raw_indices, list):
+                continue
+            valid_indices: list[int] = []
+            for raw_idx in raw_indices:
+                try:
+                    idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= idx < before_count and idx not in used_indices:
+                    used_indices.add(idx)
+                    valid_indices.append(idx)
+            if not valid_indices:
+                continue
+
+            members = [current[i] for i in valid_indices]
+            best = max(members, key=lambda b: (b.confidence, b.times_seen, len(b.title or "")))
+            canon_title = str(group.get("canonical_title") or "").strip() or best.title
+            if not _is_trackable_title(canon_title):
+                canon_title = best.title
+
+            raw_author = group.get("canonical_author")
+            canon_author: str | None = (
+                str(raw_author).strip() if isinstance(raw_author, str) and raw_author.strip() else None
+            )
+            if canon_author in {"null", "None", "N/A", "unknown"}:
+                canon_author = None
+            if canon_author is None:
+                canon_author = next((m.author for m in [best, *members] if m.author), None)
+
+            raw_texts: list[str] = []
+            frame_indices: list[int] = []
+            for member in members:
+                for rt in member.raw_texts:
+                    if rt and rt not in raw_texts:
+                        raw_texts.append(rt)
+                for fi in member.frame_indices:
+                    if fi not in frame_indices:
+                        frame_indices.append(fi)
+            frame_indices.sort()
+
+            max_h_px = max((m.spine_height_px for m in members), default=0)
+            max_w_px = max((m.spine_width_px for m in members), default=0)
+            conf_raw = group.get("confidence")
+            try:
+                conf = max(0.0, min(1.0, float(conf_raw))) if conf_raw is not None else best.confidence
+            except (TypeError, ValueError):
+                conf = best.confidence
+            conf = max(conf, max(m.confidence for m in members))
+
+            merged_books.append(
+                TrackedBook(
+                    book_id="",
+                    title=canon_title,
+                    author=canon_author,
+                    raw_texts=raw_texts,
+                    spine_height_px=max_h_px,
+                    spine_width_px=max_w_px,
+                    spine_height_cm=next((m.spine_height_cm for m in members if m.spine_height_cm), None),
+                    spine_width_cm=next((m.spine_width_cm for m in members if m.spine_width_cm), None),
+                    measurement_confidence=next((m.measurement_confidence for m in members if m.measurement_confidence), None),
+                    isbn=next((m.isbn for m in members if m.isbn), None),
+                    replacement_value=best.replacement_value,
+                    currency=best.currency,
+                    price_source=best.price_source,
+                    price_source_url=best.price_source_url,
+                    price_retrieved_at=best.price_retrieved_at,
+                    price_confidence=best.price_confidence,
+                    frame_indices=frame_indices,
+                    confidence=round(conf, 3),
+                    times_seen=sum(max(1, m.times_seen) for m in members),
+                )
+            )
+
+        for idx, book in enumerate(current):
+            if idx not in used_indices:
+                merged_books.append(book)
+
+        for seq, book in enumerate(merged_books, start=1):
+            book.book_id = f"book_{seq:03d}"
+
+        self.books = merged_books
+        self._next_id = len(merged_books) + 1
+        merged_away = before_count - len(merged_books)
+        if merged_away > 0:
+            logger.info(
+                "Consolidated inventory from %d candidate(s) down to %d unique book(s)",
+                before_count,
+                len(merged_books),
+            )
+        return merged_away
 
     def get_inventory(self) -> list[TrackedBook]:
         """Return all tracked books sorted by book_id."""
