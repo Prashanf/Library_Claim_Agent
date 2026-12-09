@@ -99,11 +99,12 @@ Library_Claim_Agent/
 ├── pricing.py                 # Async Open Library → Google Books → deterministic formula pricing
 ├── non_book_detector.py       # Post-sweep every-5th-frame non-book scan + CATEGORY_VALUES lookup
 ├── claim_packet.py            # Validation rules, weighted confidence, JSON & voice summary builder
-├── test_accuracy.py           # Ground-truth scoring skeleton (placeholder TODOs)
-├── generate_report.py         # Human-readable HTML report skeleton (placeholder TODOs)
+├── test_accuracy.py           # Ground-truth accuracy scorer (8 pass-bar checks)
+├── generate_report.py         # Standalone HTML claim report generator
 ├── ground_truth_template.json # Manual ground-truth collection template for sweep evaluation
 ├── architecture_note.md       # System design, calibration, pricing, and concurrency reference
-├── failure_log.md             # Honest failure modes, latency/cost template, and roadmap
+├── failure_log.md             # Honest failure modes, measured sweep latencies/costs, and roadmap
+├── test_log.md                # End-to-end sweep evaluation log (claim_packet_ebe1d39a.json)
 ├── requirements.txt           # Runtime Python dependencies
 ├── .env.example               # Documented environment variable template
 └── static/
@@ -141,20 +142,20 @@ Built after inspecting the multimodal live insurance intake / ADK pattern in the
 
 ## Ground Truth & Testing
 
-Use [`ground_truth_template.json`](ground_truth_template.json) to record manual counts, 20 tape-measured spines, 15 hand-checked book prices, non-book shelf items, and room dimensions prior to running a live evaluation sweep. [`test_accuracy.py`](test_accuracy.py) provides the scoring skeleton for comparing [`claim_packet.json`](claim_packet.py) against the recorded ground truth, and [`generate_report.py`](generate_report.py) provides the HTML report skeleton.
+Use [`ground_truth_template.json`](ground_truth_template.json) to record manual counts, 20 tape-measured spines, 15 hand-checked book prices, non-book shelf items, and room dimensions prior to running a live evaluation sweep. Run [`test_accuracy.py`](test_accuracy.py) (`python test_accuracy.py ground_truth.json claim_packet.json`) to score any generated packet against ground truth, [`generate_report.py`](generate_report.py) to export an HTML adjuster report, and see [`test_log.md`](test_log.md) for the recorded evaluation results on `claim_packet_ebe1d39a.json` (`7/8` pass bars met).
 
 ## Cost & Latency
 
-*To be measured from full end-to-end demo sweep:*
+*Measured from end-to-end live demo sweep (`claim_packet_ebe1d39a.json` + `server.log`, `2026-12-09`; see [`test_log.md`](test_log.md)):*
 
 | Stage | Latency | API Cost |
 |-------|---------|----------|
-| Spine detection (per frame) | `~Xs` | `~$X` *(TO BE MEASURED)* |
-| OCR identification (batched/frame) | `~Xs` | `~$X` *(TO BE MEASURED)* |
-| Pricing (per book) | `~Xs` | Free (Open Library / Google Books / Formula) |
-| Non-book scan (every 5th frame) | `~Xs` | `~$X` *(TO BE MEASURED)* |
-| Room & scale calibration | `~Xs` | `~$X` *(TO BE MEASURED)* |
-| **Total per sweep** | **`~Xs`** | **`~$X`** *(TO BE MEASURED)* |
+| Spine detection & batched OCR | `53.98s` overlapped (`20` frames, `~2.7s/frame`) | Included in `83` Flash-lite calls (`~$0.01–$0.02`) |
+| List consolidation (`reconcile_book_list`) | `0.10s` (`23 → 18` unique books) | `1` Flash-lite call |
+| Pricing (`18` books, `Semaphore(5)`) | `23.56s` *(incl. `37` HTTP `429` retries)* | Free (Open Library / Google Books / Formula) |
+| Non-book scan (`4` frames, every 5th) | `1.88s` (`10` items) | Included in `83` Flash-lite calls (`<$0.01`) |
+| Room & scale calibration (`user_reference`) | `~15.0s` *(incl. `5` model fallbacks)* | Included in `83` Flash-lite calls (`<$0.01`) |
+| **Total per session** | **`39.8s` sweep / `~15–24s` post-sweep** | **`~$0.03–$0.06` est. (`$0` on free-tier rotation)** |
 
 ## Known Limitations
 

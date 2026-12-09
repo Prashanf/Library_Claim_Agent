@@ -20,7 +20,7 @@
 
 **Root cause:** Video capture downscales every frame to `width = 640px` at JPEG quality `0.65` (`static/app.js`) to fit real-time WebSocket bandwidth limits (`512 KB` frame cap), degrading fine serif typography before spine detection sees it. Furthermore, `BookTracker._find_match()` compares stripped alphanumeric strings at a flat `similarity_threshold = 0.65`, which treats a single differing volume numeral or subtitle word as minor OCR noise.
 
-**Measured impact:** *TO BE MEASURED in ground-truth sweep (`test_accuracy.py` — track missed-spine rate on `bookshelf1.jpg`/home sweep and false-merge rate across series volumes).*
+**Measured impact:** Observed in both `server.log` and `claim_packet_ebe1d39a.json` (`test_log.md`): out of `20` ground-truth shelf titles visible in frames, `BookTracker` initially tracked `23` candidate IDs (`book_001`–`book_023`) and post-sweep consolidation (`23 → 20 → 18`) dropped `2` real books (*India's Most Fearless 3* and *Complex Variables and Applications*), yielding a `10.00%` count error (`18` vs `20`) while cross-contaminating adjacent authors on `2` titles (*Business Law* and *श्रीमद्भगवद्गीता*); meanwhile `3` frames dropped `Malformed spine detection JSON`.
 
 **What I'd change:** Keep full-resolution (`1280px`) local keyframe snapshots or crop high-res spine ROIs using initial bounding boxes for a clean second-pass OCR read; update `BookTracker._similarity()` to perform an exact volume/number check (never merging books whose trailing numbers or distinct Roman numerals differ) before applying the `0.65` fuzzy threshold.
 
@@ -32,7 +32,7 @@
 
 **Root cause:** `measure_spines()` applies one global scalar `pixels_per_cm` derived from the calibration frame across all frames regardless of camera distance changes during the walk-through; it assumes orthographic projection perpendicular to the shelf plane without perspective/homography correction or camera-distance tracking.
 
-**Measured impact:** Observed in `verify_phase3.py` real shelf run where fallback bounding-box scale yielded `72.8 cm` spine heights when pixel heights were evaluated against an mismatched per-frame distance scale *(TO BE MEASURED systematically against 20 ruler-measured spines in `ground_truth_template.json`)*.
+**Measured impact:** Observed in `verify_phase3.py` real shelf run where fallback bounding-box scale yielded `72.8 cm` spine heights and confirmed systematically in live session `ebe1d39a` (`test_log.md`): with `standard_ruler` (`conf=0.67`) shelf calibration, `3/18` detected books hit `validate_inventory()` outlier warnings (*Theory of Functions of a Complex Variable* `width=42.69 cm`, *Balidan* `height=51.46 cm`, *Raavan* `height=53.78 cm`), while overall calibrated room and clean spine measurements landed at `9.09%` error relative to the `+10%` ground-truth baseline (`7.00 m²` vs `7.70 m²` floor area).
 
 **What I'd change:** Store per-frame calibration anchors (re-calibrating whenever shelf opening spacing or camera distance shifts significantly across frames), apply basic 4-corner planar rectification on detected rectangular shelf bays or reference cards before dividing `px / pixels_per_cm`, and clamp/re-anchor outliers using median spine height across each shelf row (`20–26 cm` median check).
 
@@ -40,31 +40,30 @@
 
 ## Cost Per Sweep
 
-*To be filled in after full end-to-end demo sweep (currently placeholders):*
+*Measured from end-to-end live session `ff6dde0b875d47e2b36e68311118092a` (`claim_packet_ebe1d39a.json` + `server.log`, `2026-12-09`; see [`test_log.md`](test_log.md)):*
 
 | Metric | Value |
 |--------|-------|
-| Total API cost | `$X.XX` *(TO BE MEASURED)* |
-| Gemini Flash calls | `N calls` *(TO BE MEASURED)* |
-| Gemini Live session | `X minutes` *(TO BE MEASURED)* |
-| Open Library lookups | `N calls (free)` *(TO BE MEASURED)* |
-| Google Books lookups | `N calls` *(TO BE MEASURED)* |
-| Total sweep duration | `X:XX` *(TO BE MEASURED)* |
-| Post-processing time | `X:XX` *(TO BE MEASURED)* |
+| Total API cost | `~$0.03 – $0.06` est. (`$0` on free-tier rotated keys) |
+| Gemini Flash calls | `83 calls` (`7` probe + spine/OCR/consolidation + non-book + room measurement; `10` auto-fallbacks to `gemini-3.1-flash-lite`) |
+| Gemini Live session | `~7.5 minutes` active WebSocket connection (`12:04:44`–`12:12:10 IST`) |
+| Open Library lookups | `18 lookups` (free; `0` retail-linked ISBNs resolved) |
+| Google Books lookups | `18 primary + 37 HTTP 429 retries` (`0` API hits -> `18` fell back to `estimate_price()`) |
+| Total sweep duration | `39.8s` recorded sweep (`72` frames captured across shelf + room) |
+| Post-processing time | `~16s` (shelf pricing/non-book) + `~15s` (room estimation) |
 
 ## Latency Per Stage
 
 | Stage | Duration | Notes |
 |-------|----------|-------|
-| Sweep capture | `~180s` *(TO BE MEASURED)* | User-controlled; `2 fps`, `180`-frame cap |
-| Spine detection | `~Xs per frame` *(TO BE MEASURED)* | `Semaphore(3)` |
-| OCR extraction | `~Xs per frame` *(TO BE MEASURED)* | Batched per frame (`identify_books_batch`) |
-| Scale calibration | `~Xs` *(TO BE MEASURED)* | `auto_calibrate` hierarchy |
-| Room estimation | `~Xs` *(TO BE MEASURED)* | Single/coalesced Vision call |
-| Book pricing | `~Xs total` *(TO BE MEASURED)* | `Semaphore(5)`, cache + APIs + formula |
-| Non-book scan | `~Xs total` *(TO BE MEASURED)* | Every 5th frame, `Semaphore(3)` |
+| Sweep capture | `39.8s` recorded (`~2 fps`) | User-controlled; `72` frames captured (`180`-frame cap) |
+| Spine detection & OCR | `53.98s` overlapped (`~2.7s/frame`) | `20` active shelf frames (`243` spines), `Semaphore(3)` |
+| List consolidation | `0.10s` | `reconcile_book_list()` (`23 → 20 → 18` candidates) |
+| Room calibration & estimation | `~15.0s` | `12:11:55`–`12:12:10` (included `5` `ServerError` retries onto `gemini-3.1-flash-lite`) |
+| Book pricing | `23.56s total` | `Semaphore(5)`, `18` books; inflated by `37` HTTP `429` (`2s` retry backoff each) |
+| Non-book scan | `1.88s total` | `4` sampled frames (every 5th), `Semaphore(3)` -> `10` items |
 | Packet assembly & validation | `<0.1s` | Local deterministic Python (`claim_packet.py`) |
-| **Total to packet** | **`~Xs after sweep end`** *(TO BE MEASURED)* | Target: `< 5 minutes` |
+| **Total to packet** | **`~15–24s after sweep end`** | Target: `< 5 minutes` (`300s`) |
 
 ## What I'd Do With Two More Weeks
 
@@ -72,4 +71,4 @@
 2. **Volume-aware two-pass deduplication & multi-frame OCR fusion:** Add explicit numeral/edition mismatch guards in `BookTracker` and merge partial spine text tokens seen across adjacent frames (`times_seen > 1`) before final OCR cleanup.
 3. **Per-shelf scale re-anchoring & planar perspective correction:** Recompute `pixels_per_cm` per bookcase section from shelf divider geometry or reference cards and rectify tilted bounding boxes so walking closer/farther mid-sweep does not skew `spine_height_cm`.
 4. **Guided "re-capture low-confidence shelf" flow:** Track frames with high spine count + low OCR confidence and let Alex ask the policyholder to step back to just that shelf before ending the sweep.
-5. **Independent checker & HTML report export (`generate_report.py` + `test_accuracy.py`):** Complete `generate_report.py` to output an adjuster-ready HTML report alongside `claim_packet.json`, and run `test_accuracy.py` against a manually measured multi-shelf `ground_truth.json` dataset.
+5. **Independent checker agent & multi-shelf benchmark expansion:** Add a decoupled verifier pass to audit disagreement between raw spine crops, `reconcile_book_list()` merges, and pricing URLs, and expand [`test_accuracy.py`](test_accuracy.py) evaluation from a single drawer shelf (`20` books) to multi-unit home libraries (`100+` books) alongside [`generate_report.py`](generate_report.py) HTML exports.
