@@ -7,9 +7,8 @@
 
 from __future__ import annotations
 
-# TODO: Replace [AUTHOR_EMAIL] before submission
 __author__ = "Prashant Sharma"
-__author_email__ = "[AUTHOR_EMAIL]"
+__author_email__ = "pras2051998@gmail.com, 22f1000640@ds.study.iitm.ac.in"
 __submission__ = "cozmo-ai-library-claim-agent-dec-2026"
 
 import json
